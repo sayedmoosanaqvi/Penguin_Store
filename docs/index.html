@@ -32,7 +32,8 @@
   <meta name="description" content="Penguin Store: Next-generation e-commerce platform powered by Supabase, CTRL-X multi-agent AI, voice shopping concierge, interactive 3D digital twins, and verified review trust engine.">
   <meta name="keywords" content="e-commerce, 3D shopping, AI shopping assistant, CTRL-X, voice concierge, Supabase, Flutter Web, B2B wholesale, digital twins">
   <meta name="author" content="Penguin Store">
-  <meta name="theme-color" content="#0D1B2A">
+  <meta name="theme-color" content="#0A0E17">
+  <meta name="color-scheme" content="dark light">
 
   <!-- Open Graph / Facebook / LinkedIn -->
   <meta property="og:type" content="website">
@@ -78,16 +79,22 @@
   </script>
 
   <style>
+    html {
+      background-color: #0A0E17;
+      color-scheme: dark;
+    }
     body {
       margin: 0;
       padding: 0;
-      background-color: #0b132b;
+      background-color: #0A0E17;
       color: #ffffff;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
       overflow: hidden;
       user-select: none;
       -webkit-user-select: none;
     }
+    /* Flutter hosts its canvas inside flt-glass-pane; keep any gap dark too. */
+    flt-glass-pane, flt-scene-host { background-color: #0A0E17; }
     #penguin-boot-loader {
       position: fixed;
       inset: 0;
@@ -96,7 +103,7 @@
       flex-direction: column;
       align-items: center;
       justify-content: center;
-      background: radial-gradient(circle at 50% 38%, #13294b 0%, #0b132b 72%);
+      background: radial-gradient(circle at 50% 38%, #111b30 0%, #0A0E17 72%);
       transition: opacity 260ms ease-out;
     }
     #penguin-boot-loader.fade-out {

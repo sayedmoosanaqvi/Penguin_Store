@@ -554,3 +554,111 @@ def test_full_stripe_and_cod_order_fulfillment_lifecycle():
                 sb.table("orders").delete().in_("id", created_order_ids).execute()
         except Exception:
             pass
+
+
+# ---------------------------------------------------------------------------
+# 7. PHASE 3: B2B MOQ TIER PRICING & WHOLESALE RFQ LIFECYCLE
+# ---------------------------------------------------------------------------
+
+
+def test_b2b_moq_pricing_and_rfq_lifecycle():
+    from app.core.security import get_current_user, get_optional_current_user
+    from app.routers.orders import (
+        CartItem,
+        calculate_server_order_pricing,
+        compute_authoritative_unit_price,
+    )
+
+    sample_prod = {
+        "id": 144,
+        "name": "B2B Wholesale Reference Product",
+        "category": "Electronics",
+        "price": 100.0,
+        "stock": 500,
+        "is_active": True,
+    }
+
+    # Exact server-side MOQ discount tiers: 1-9 => 0%, 10-49 => 12% off, 50+ => 22% off
+    assert compute_authoritative_unit_price(sample_prod, quantity=1) == 100.0
+    assert compute_authoritative_unit_price(sample_prod, quantity=9) == 100.0
+    assert compute_authoritative_unit_price(sample_prod, quantity=10) == 88.0
+    assert compute_authoritative_unit_price(sample_prod, quantity=49) == 88.0
+    assert compute_authoritative_unit_price(sample_prod, quantity=50) == 78.0
+
+    # Variant + MOQ + Add-on calculation verification
+    pricing = calculate_server_order_pricing(
+        [CartItem(product_id=144, quantity=10, pricing_mode="B2B")],
+        promo_code="PENGUIN10",
+        product_lookup=lambda _pid: sample_prod,
+    )
+    assert pricing["subtotal"] == 880.0
+    assert pricing["discount"] == 88.0
+    assert pricing["tax"] == 39.6
+    assert pricing["total"] == 831.6
+
+    # RFQ create -> buyer read -> admin quote/approve lifecycle
+    admin_row, cust_row = _find_or_stub_admin_and_customer()
+    assert cust_row is not None and admin_row is not None
+    buyer = User(
+        id=int(cust_row["id"]),
+        email=str(cust_row["email"]).strip().lower(),
+        is_admin=False,
+        role="customer",
+        is_active=True,
+    )
+    admin = User(
+        id=int(admin_row["id"]),
+        email=str(admin_row["email"]).strip().lower(),
+        is_admin=True,
+        role="admin",
+        is_active=True,
+    )
+
+    created_rfq_id: int | None = None
+    try:
+        app.dependency_overrides[get_current_user] = lambda: buyer
+        app.dependency_overrides[get_optional_current_user] = lambda: buyer
+
+        with TestClient(app) as tc:
+            create_rfq = tc.post(
+                "/api/v1/rfq",
+                json={
+                    "product_id": 144,
+                    "product_name": "QA B2B Bulk Item",
+                    "customer_email": buyer.email,
+                    "customer_name": "QA B2B Buyer",
+                    "company_name": "Penguin Wholesale QA",
+                    "quantity": 25,
+                    "target_unit_price": 75.0,
+                    "customization_notes": "Custom logo packaging QA test",
+                },
+            )
+            assert create_rfq.status_code == 201, create_rfq.text
+            created_rfq_id = int(create_rfq.json()["id"])
+            assert create_rfq.json()["status"] == "Pending"
+
+            my_rfqs = tc.get("/api/v1/rfq/my")
+            assert my_rfqs.status_code == 200
+            assert created_rfq_id in {int(r["id"]) for r in my_rfqs.json()["items"]}
+
+            app.dependency_overrides[get_current_user] = lambda: admin
+            upd = tc.patch(
+                f"/api/v1/admin/rfq/{created_rfq_id}",
+                json={
+                    "status": "Approved",
+                    "admin_quote_price": 78.5,
+                    "admin_reply": "Approved wholesale pallet pricing.",
+                },
+            )
+            assert upd.status_code == 200, upd.text
+            assert upd.json()["status"] == "Approved"
+            assert upd.json()["admin_quote_price"] == 78.5
+    finally:
+        app.dependency_overrides.pop(get_current_user, None)
+        app.dependency_overrides.pop(get_optional_current_user, None)
+        if created_rfq_id is not None:
+            try:
+                get_supabase_client().table("rfq_requests").delete().eq("id", created_rfq_id).execute()
+            except Exception:
+                pass
+

@@ -5,7 +5,17 @@ import 'package:penguin_store/values/colors.dart';
 import 'package:flutter/material.dart';
 
 class ThemeProvider extends ChangeNotifier {
-  ThemeMode _themeMode = ThemeMode.light;
+  /// Fresh preference key (`v2`): deliberately ignores any legacy `theme_mode`
+  /// value so every existing browser boots into Dark Mode on its next visit.
+  /// Only an explicit choice made AFTER this release is ever persisted/restored.
+  static const String prefKey = 'penguin_theme_mode_v2';
+
+  /// Exact Penguin Store dark scaffold colour (also used by web/index.html).
+  static const Color darkScaffold = Color(0xFF0A0E17);
+  static const Color darkSurface = Color(0xFF121826);
+  static const Color darkSurfaceHigh = Color(0xFF182033);
+
+  ThemeMode _themeMode = ThemeMode.dark;
 
   ThemeMode get themeMode => _themeMode;
   bool get isDarkMode => _themeMode == ThemeMode.dark;
@@ -15,37 +25,29 @@ class ThemeProvider extends ChangeNotifier {
   }
 
   Future<void> _loadThemePreference() async {
-    String? savedTheme = SharedPreferencesHelper.getString('theme_mode');
-    if (savedTheme == 'dark') {
-      _themeMode = ThemeMode.dark;
+    final saved = SharedPreferencesHelper.getString(prefKey);
+    if (saved == 'light') {
+      _themeMode = ThemeMode.light;
       notifyListeners();
     }
+    // `dark`, null (first visit / legacy browsers) and anything else => Dark.
   }
 
   void toggleTheme() {
-    _themeMode =
-        _themeMode == ThemeMode.light ? ThemeMode.dark : ThemeMode.light;
-
-    // Notify listeners immediately for instant UI update
-    notifyListeners();
-
-    // Save preference in background (non-blocking)
-    SharedPreferencesHelper.setString(
-      'theme_mode',
-      _themeMode == ThemeMode.dark ? 'dark' : 'light',
-    );
+    setTheme(_themeMode == ThemeMode.dark ? ThemeMode.light : ThemeMode.dark);
   }
 
   void setTheme(ThemeMode mode) {
-    _themeMode = mode;
+    // The app only exposes Dark / Light; never fall back to ThemeMode.system.
+    _themeMode = mode == ThemeMode.light ? ThemeMode.light : ThemeMode.dark;
 
     // Notify listeners immediately for instant UI update
     notifyListeners();
 
-    // Save preference in background (non-blocking)
+    // Persist the user's explicit choice (non-blocking)
     SharedPreferencesHelper.setString(
-      'theme_mode',
-      mode == ThemeMode.dark ? 'dark' : 'light',
+      prefKey,
+      _themeMode == ThemeMode.dark ? 'dark' : 'light',
     );
   }
 
@@ -197,23 +199,30 @@ class ThemeProvider extends ChangeNotifier {
       ),
       brightness: Brightness.dark,
       primaryColor: PRIMARY_BLUE,
-      scaffoldBackgroundColor: Color(0xFF121212),
+      scaffoldBackgroundColor: darkScaffold,
       fontFamily: 'Poppins',
       colorScheme: ColorScheme.dark(
         primary: Color(0xFF38BDF8),          // High-contrast icy sky on dark surface
+        onPrimary: Color(0xFF04121F),
         secondary: ACCENT_TEAL,
         tertiary: GRADIENT_INDIGO,
-        surface: Color(0xFF1E1E1E),
+        surface: darkSurface,
+        surfaceContainerLowest: Color(0xFF0E1420),
+        surfaceContainerLow: darkSurface,
+        surfaceContainer: Color(0xFF151D2E),
+        surfaceContainerHigh: darkSurfaceHigh,
+        surfaceContainerHighest: Color(0xFF1E283D),
         error: Color(0xFFF87171),
-        onSurface: Color(0xFFF8FAFC),        // 15.6:1 contrast
-        onSurfaceVariant: Color(0xFFCBD5E1), // 10.4:1 contrast (WCAG AAA)
-        outline: Color(0xFF94A3B8),          // >= 4.5:1 UI border contrast
-        outlineVariant: Color(0xFF334155),
+        onSurface: Color(0xFFF8FAFC),        // ~17:1 contrast on #0A0E17
+        onSurfaceVariant: Color(0xFFCBD5E1), // ~11:1 contrast (WCAG AAA)
+        outline: Color(0xFF8A9BB4),          // >= 4.5:1 UI border contrast
+        outlineVariant: Color(0xFF2A364D),
       ),
       appBarTheme: AppBarTheme(
-        backgroundColor: Color(0xFF121212),
+        backgroundColor: darkScaffold,
         foregroundColor: Color(0xFFF8FAFC),
         elevation: 0,
+        scrolledUnderElevation: 0,
         centerTitle: true,
         titleTextStyle: TextStyle(
           fontFamily: 'Poppins',
@@ -273,7 +282,7 @@ class ThemeProvider extends ChangeNotifier {
       ),
       inputDecorationTheme: InputDecorationTheme(
         filled: true,
-        fillColor: Color(0xFF1E1E1E),
+        fillColor: darkSurface,
         contentPadding: EdgeInsets.symmetric(horizontal: 20, vertical: 16),
         border: OutlineInputBorder(
           borderRadius: BorderRadius.circular(16),
@@ -281,7 +290,7 @@ class ThemeProvider extends ChangeNotifier {
         ),
         enabledBorder: OutlineInputBorder(
           borderRadius: BorderRadius.circular(16),
-          borderSide: BorderSide(color: Color(0xFF334155)),
+          borderSide: BorderSide(color: Color(0xFF3A4863)),
         ),
         focusedBorder: OutlineInputBorder(
           borderRadius: BorderRadius.circular(16),
@@ -289,19 +298,43 @@ class ThemeProvider extends ChangeNotifier {
         ),
         labelStyle: TextStyle(
           fontFamily: 'Poppins',
-          color: Color(0xFFCBD5E1), // 10.4:1 contrast
+          color: Color(0xFFCBD5E1), // ~11:1 contrast
         ),
         hintStyle: TextStyle(
           fontFamily: 'Poppins',
-          color: Color(0xFF94A3B8), // 5.5:1 contrast on #1E1E1E (WCAG AA >= 4.5:1)
+          color: Color(0xFF9AA9C0), // ~7:1 contrast on #121826 (WCAG AA >= 4.5:1)
         ),
       ),
+      dropdownMenuTheme: DropdownMenuThemeData(
+        menuStyle: MenuStyle(
+          backgroundColor: WidgetStatePropertyAll(darkSurfaceHigh),
+        ),
+      ),
+      popupMenuTheme: PopupMenuThemeData(
+        color: darkSurfaceHigh,
+        textStyle: TextStyle(color: Color(0xFFF8FAFC), fontFamily: 'Poppins'),
+      ),
+      dialogTheme: DialogThemeData(
+        backgroundColor: darkSurfaceHigh,
+        surfaceTintColor: Colors.transparent,
+      ),
+      bottomSheetTheme: BottomSheetThemeData(
+        backgroundColor: darkSurface,
+        surfaceTintColor: Colors.transparent,
+        modalBackgroundColor: darkSurface,
+      ),
+      snackBarTheme: SnackBarThemeData(
+        backgroundColor: Color(0xFF1E283D),
+        contentTextStyle: TextStyle(color: Color(0xFFF8FAFC)),
+        behavior: SnackBarBehavior.floating,
+      ),
+      dividerTheme: DividerThemeData(color: Color(0xFF2A364D), thickness: 1),
       cardTheme: CardThemeData(
-        color: Color(0xFF1E1E1E),
+        color: darkSurface,
         elevation: 0,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(16),
-          side: BorderSide(color: Colors.white.withValues(alpha: 0.10), width: 1),
+          side: BorderSide(color: Colors.white.withValues(alpha: 0.12), width: 1),
         ),
       ),
       textTheme: TextTheme(

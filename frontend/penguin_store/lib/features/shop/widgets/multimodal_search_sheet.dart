@@ -8,6 +8,7 @@ import 'package:penguin_store/core/providers/voice_provider.dart';
 import 'package:penguin_store/features/shop/screens/visual_search_results_screen.dart';
 import 'package:penguin_store/features/shop/services/visual_search_service.dart';
 import 'package:penguin_store/features/shop/widgets/custom_toast.dart';
+import 'package:penguin_store/features/shop/widgets/visual_camera_capture_modal.dart';
 
 /// Opens the Hybrid Multimodal AI Search modal allowing users to combine an
 /// optional photo (Camera/Gallery) with spoken or typed refinements (e.g.
@@ -65,7 +66,16 @@ class _MultimodalSearchSheetState extends State<MultimodalSearchSheet> {
 
   Future<void> _pickImage(ImageSource source) async {
     if (_isSearching) return;
-    final picked = await _visualSearchService.pickImageForSearch(source);
+    PickedSearchImage? picked;
+    if (source == ImageSource.camera) {
+      final res = await openVisualCameraSearch(
+        context,
+        service: _visualSearchService,
+      );
+      picked = res?.image;
+    } else {
+      picked = await _visualSearchService.pickImageForSearch(source);
+    }
     if (!mounted || picked == null) return;
     setState(() {
       _selectedImage = picked;

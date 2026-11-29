@@ -10,12 +10,12 @@ import 'package:penguin_store/features/shop/models/product_model.dart';
 import 'package:penguin_store/features/shop/providers/product_provider.dart';
 import 'package:penguin_store/features/shop/providers/shop_state_provider.dart';
 import 'package:penguin_store/features/shop/services/showcase_3d_service.dart';
-import 'package:penguin_store/features/shop/widgets/multimodal_search_sheet.dart';
 import 'package:penguin_store/features/shop/widgets/product_card.dart';
 import 'package:penguin_store/features/shop/widgets/product_card_skeleton.dart';
 import 'package:penguin_store/features/shop/widgets/product_filters.dart';
 import 'package:penguin_store/features/shop/widgets/right_drawer.dart';
 import 'package:penguin_store/features/shop/widgets/top_nav_bar.dart';
+import 'package:penguin_store/features/shop/widgets/visual_search_flow.dart';
 import 'package:penguin_store/features/shop/widgets/voice_concierge_overlay.dart';
 
 class DiscoverScreen extends StatefulWidget {
@@ -654,13 +654,13 @@ class _DiscoverScreenState extends State<DiscoverScreen>
                             ),
                           IconButton(
                             visualDensity: VisualDensity.compact,
-                            tooltip: 'Multimodal AI Search (Image + Voice)',
+                            tooltip: 'Live Camera Visual Search',
                             icon: const Icon(
                               Icons.camera_alt_outlined,
                               color: Colors.white,
                               size: 19,
                             ),
-                            onPressed: () => showMultimodalSearchSheet(
+                            onPressed: () => launchVisualCameraSearch(
                               context,
                               initialQuery: _searchQuery.trim(),
                             ),

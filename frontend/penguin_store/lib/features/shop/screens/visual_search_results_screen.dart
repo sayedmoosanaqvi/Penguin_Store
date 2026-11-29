@@ -6,6 +6,8 @@ import 'package:image_picker/image_picker.dart';
 import 'package:provider/provider.dart';
 
 import 'package:penguin_store/core/providers/voice_provider.dart';
+import 'package:penguin_store/features/shop/widgets/multimodal_search_sheet.dart';
+import 'package:penguin_store/features/shop/widgets/visual_camera_capture_modal.dart';
 import '../models/product_model.dart';
 import '../services/visual_search_service.dart';
 import '../widgets/product_card.dart';
@@ -35,6 +37,7 @@ class _VisualSearchResultsScreenState extends State<VisualSearchResultsScreen> {
 
   late List<dynamic> _matches;
   Uint8List? _queryImageBytes;
+  String _queryFilename = 'query_photo.jpg';
   late Map<String, dynamic> _analysis;
   String? _statusMessage;
   bool _isSearchingAgain = false;
@@ -138,19 +141,35 @@ class _VisualSearchResultsScreenState extends State<VisualSearchResultsScreen> {
   Future<void> _runNewVisualSearch(ImageSource source) async {
     if (_isSearchingAgain) return;
 
-    final picked = await _visualSearchService.pickImageForSearch(source);
+    PickedSearchImage? picked;
+    if (source == ImageSource.camera) {
+      // Live viewfinder on Web / native camera on mobile (never a file dialog).
+      final res = await openVisualCameraSearch(
+        context,
+        service: _visualSearchService,
+      );
+      if (!mounted || res == null) return;
+      if (res.openMultimodal) {
+        await showMultimodalSearchSheet(context);
+        return;
+      }
+      picked = res.image;
+    } else {
+      picked = await _visualSearchService.pickImageForSearch(source);
+    }
     if (picked == null || !mounted) return;
 
     setState(() {
       _isSearchingAgain = true;
-      _loadingStepText = 'Extracting 2048-D visual features...';
-      _queryImageBytes = picked.bytes;
+      _loadingStepText = 'Analyzing your photo with AI Vision...';
+      _queryImageBytes = picked!.bytes;
+      _queryFilename = picked.filename;
     });
 
     Future<void>.delayed(const Duration(milliseconds: 500), () {
       if (mounted && _isSearchingAgain) {
         setState(() {
-          _loadingStepText = 'Searching catalog vectors & calibrating tiers...';
+          _loadingStepText = 'Matching the live catalog & calibrating tiers...';
         });
       }
     });
@@ -191,14 +210,15 @@ class _VisualSearchResultsScreenState extends State<VisualSearchResultsScreen> {
 
     setState(() {
       _isSearchingAgain = true;
-      _loadingStepText =
-          'Fusing photo vector + "$q" via Reciprocal Rank Fusion...';
+      _loadingStepText = q.isEmpty
+          ? 'Re-ranking with your photo...'
+          : 'Fusing your photo + "$q" via Reciprocal Rank Fusion...';
     });
 
     try {
       final response = await _visualSearchService.searchMultimodal(
         imageBytes: _queryImageBytes,
-        filename: 'query_photo.png',
+        filename: _queryFilename,
         queryText: q.isEmpty ? null : q,
         only3d: _only3dRefine,
       );
@@ -413,6 +433,7 @@ class _VisualSearchResultsScreenState extends State<VisualSearchResultsScreen> {
   ) {
     final bool wasDeblurred = _analysis['was_deblurred'] == true;
     final String? detectedCategory = _analysis['detected_category']?.toString();
+    final String? detectedLabel = _analysis['detected_label']?.toString().trim();
     final dynamic searchTimeMs = _analysis['search_time_ms'];
     final bool isMultimodal = _analysis['search_mode'] == 'multimodal_rrf';
     final String? queryText = _analysis['query_text']?.toString().trim();
@@ -510,6 +531,17 @@ class _VisualSearchResultsScreenState extends State<VisualSearchResultsScreen> {
                         fontWeight: FontWeight.w800,
                       ),
                     ),
+                    if (detectedLabel != null && detectedLabel.isNotEmpty) ...[
+                      const SizedBox(height: 3),
+                      Text(
+                        'Detected: $detectedLabel',
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ],
                     const SizedBox(height: 4),
                     Text(
                       summaryText,

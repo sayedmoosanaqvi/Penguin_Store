@@ -62,6 +62,28 @@ class VisualSearchService {
     }
   }
 
+  /// Native Android/iOS: open the OS camera directly (`ImageSource.camera`).
+  /// Never used on Web (the live `getUserMedia` modal handles Web).
+  Future<PickedSearchImage?> pickNativeCamera() async {
+    try {
+      final XFile? image = await _picker.pickImage(
+        source: ImageSource.camera,
+        maxWidth: 1280,
+        maxHeight: 1280,
+        imageQuality: 88,
+        preferredCameraDevice: CameraDevice.rear,
+      );
+      if (image == null) return null;
+      final bytes = await image.readAsBytes();
+      if (bytes.isEmpty) return null;
+      final name = image.name.trim().isNotEmpty ? image.name.trim() : 'camera_capture.jpg';
+      return PickedSearchImage(bytes: bytes, filename: name);
+    } catch (e) {
+      debugPrint('Native camera exception: $e');
+      return null;
+    }
+  }
+
   /// Step 1: Pick an image from camera or gallery.
   /// On Flutter Web (`kIsWeb`), uses `FilePicker.pickFile` directly on bytes so
   /// desktop/mobile browsers never silently drop `ImageSource.camera` or lose

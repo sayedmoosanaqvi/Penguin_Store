@@ -599,6 +599,23 @@ def analyze_image_with_groq_vision(
 
     for model_id in candidate_models:
         try:
+            groq_payload: dict[str, Any] = {
+                "model": model_id,
+                "temperature": 0.1,
+                "max_tokens": 240,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": prompt_text},
+                            {"type": "image_url", "image_url": {"url": data_url}},
+                        ],
+                    }
+                ],
+            }
+            if "qwen" in model_id.lower():
+                groq_payload["reasoning_effort"] = "none"
+
             with httpx.Client(http2=False, timeout=httpx.Timeout(14.0, connect=5.0)) as client:
                 resp = client.post(
                     "https://api.groq.com/openai/v1/chat/completions",
@@ -606,20 +623,7 @@ def analyze_image_with_groq_vision(
                         "Authorization": f"Bearer {api_key}",
                         "Content-Type": "application/json",
                     },
-                    json={
-                        "model": model_id,
-                        "temperature": 0.1,
-                        "max_tokens": 240,
-                        "messages": [
-                            {
-                                "role": "user",
-                                "content": [
-                                    {"type": "text", "text": prompt_text},
-                                    {"type": "image_url", "image_url": {"url": data_url}},
-                                ],
-                            }
-                        ],
-                    },
+                    json=groq_payload,
                 )
             if resp.status_code != 200:
                 logger.debug("Groq Vision model %s returned HTTP %s; trying fallback.", model_id, resp.status_code)

@@ -3,16 +3,15 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
-import 'package:image_picker/image_picker.dart';
 import 'package:provider/provider.dart';
 
 import 'package:penguin_store/features/shop/models/product_model.dart';
+import 'package:penguin_store/features/shop/widgets/visual_search_flow.dart';
 import 'package:penguin_store/features/shop/providers/auth_provider.dart';
 import 'package:penguin_store/features/shop/providers/product_provider.dart';
 import 'package:penguin_store/features/shop/providers/shop_state_provider.dart';
 import 'package:penguin_store/features/shop/services/visual_search_service.dart';
 import 'package:penguin_store/core/providers/voice_provider.dart';
-import 'package:penguin_store/features/shop/widgets/multimodal_search_sheet.dart';
 import 'package:penguin_store/features/shop/widgets/voice_concierge_overlay.dart';
 import 'package:penguin_store/features/shop/widgets/top_nav_bar.dart';
 import 'package:penguin_store/features/shop/widgets/right_drawer.dart';
@@ -26,7 +25,6 @@ import 'package:penguin_store/features/shop/widgets/penguin_search_bar.dart';
 import 'package:penguin_store/features/shop/widgets/studio_product_image.dart';
 import 'package:penguin_store/features/shop/services/showcase_3d_service.dart';
 import 'package:penguin_store/core/widgets/animated_widgets.dart';
-import 'package:penguin_store/features/shop/screens/visual_search_results_screen.dart';
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
@@ -172,139 +170,16 @@ class _HomeScreenState extends State<HomeScreen>
     ]);
   }
 
-  Future<void> _startVisualSearch(
-    ImageSource source, {
-    Future<PickedSearchImage?>? preTriggeredPick,
-  }) async {
+  Future<void> _openVisualCamera() async {
     if (_visualSearchLoading) return;
-
-    final picked = await (preTriggeredPick ??
-        _visualSearchService.pickImageForSearch(source));
-    if (picked == null || !mounted) return;
-
-    setState(() => _visualSearchLoading = true);
-
-    bool dialogVisible = true;
-
-    showDialog<void>(
-      context: context,
-      barrierDismissible: false,
-      builder: (dialogContext) {
-        return PopScope(
-          canPop: false,
-          child: AlertDialog(
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(15),
-            ),
-            content: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(8),
-                  child: Image.memory(
-                    picked.bytes,
-                    width: 46,
-                    height: 46,
-                    fit: BoxFit.cover,
-                  ),
-                ),
-                const SizedBox(width: 14),
-                const SizedBox(
-                  width: 22,
-                  height: 22,
-                  child: CircularProgressIndicator(
-                    strokeWidth: 2.5,
-                  ),
-                ),
-                const SizedBox(width: 14),
-                const Flexible(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        'Analyzing your photo...',
-                        style: TextStyle(
-                          fontSize: 13,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                      SizedBox(height: 2),
-                      Text(
-                        'Matching Penguin Store catalog via AI Vision & RRF',
-                        style: TextStyle(fontSize: 11),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            ),
-          ),
-        );
+    await launchVisualCameraSearch(
+      context,
+      service: _visualSearchService,
+      initialQuery: _searchQuery.trim(),
+      onBusyChanged: (busy) {
+        if (mounted) setState(() => _visualSearchLoading = busy);
       },
-    ).then((_) => dialogVisible = false);
-
-    try {
-      final result = await _visualSearchService.searchWithImageBytes(
-        picked.bytes,
-        filename: picked.filename,
-      );
-
-      if (!mounted) return;
-
-      if (dialogVisible) {
-        Navigator.of(context, rootNavigator: true).pop();
-        dialogVisible = false;
-      }
-
-      if (result.isError) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(result.message),
-            backgroundColor: Theme.of(context).colorScheme.error,
-          ),
-        );
-        return;
-      }
-
-      if (result.matches.isEmpty) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(result.message),
-          ),
-        );
-      }
-
-      Navigator.push(
-        context,
-        MaterialPageRoute(
-          builder: (_) => VisualSearchResultsScreen(
-            matches: result.matches,
-            queryImageBytes: result.queryImageBytes,
-            analysis: result.analysis,
-            statusMessage: result.message,
-          ),
-        ),
-      );
-    } catch (e) {
-      if (!mounted) return;
-
-      if (dialogVisible) {
-        Navigator.of(context, rootNavigator: true).pop();
-        dialogVisible = false;
-      }
-
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('Visual search failed: $e'),
-          backgroundColor: Theme.of(context).colorScheme.error,
-        ),
-      );
-    } finally {
-      if (mounted) {
-        setState(() => _visualSearchLoading = false);
-      }
-    }
+    );
   }
 
   Future<void> _handleVoiceSearch() async {
@@ -317,90 +192,6 @@ class _HomeScreenState extends State<HomeScreen>
     final clean = transcript.trim();
     _searchController.text = clean;
     _handleHomeQueryChanged(clean);
-  }
-
-  void _showVisualSearchOptions() {
-    showModalBottomSheet<void>(
-      context: context,
-      showDragHandle: true,
-      builder: (sheetContext) {
-        return SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(12, 0, 12, 16),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                const ListTile(
-                  title: Text(
-                    'AI Visual & Multimodal Search',
-                    style: TextStyle(
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
-                  subtitle: Text(
-                    'Search with a photo, or combine an image with spoken/typed filters.',
-                  ),
-                ),
-                ListTile(
-                  leading: Icon(
-                    Icons.auto_awesome_rounded,
-                    color: Theme.of(context).colorScheme.primary,
-                  ),
-                  title: const Text(
-                    'Multimodal Hybrid Search (Image + Voice/Text)',
-                    style: TextStyle(fontWeight: FontWeight.w700),
-                  ),
-                  subtitle: const Text(
-                    'Combine a photo with "under \$250" or "3D model" via RRF',
-                  ),
-                  onTap: () {
-                    Navigator.pop(sheetContext);
-                    showMultimodalSearchSheet(
-                      context,
-                      initialQuery: _searchQuery.trim(),
-                    );
-                  },
-                ),
-                const Divider(height: 1),
-                ListTile(
-                  leading: const Icon(Icons.camera_alt_outlined),
-                  title: const Text('Quick Photo Search (Upload / Camera)'),
-                  subtitle: const Text(
-                    'Select a photo or snap with your device camera',
-                  ),
-                  onTap: () {
-                    // Trigger picker synchronously inside the user gesture BEFORE popping
-                    // so Chrome/Edge/Safari Web never drops transient file-dialog activation!
-                    final pickFuture = _visualSearchService.pickImageForSearch(
-                      ImageSource.camera,
-                    );
-                    Navigator.pop(sheetContext);
-                    _startVisualSearch(
-                      ImageSource.camera,
-                      preTriggeredPick: pickFuture,
-                    );
-                  },
-                ),
-                ListTile(
-                  leading: const Icon(Icons.photo_library_outlined),
-                  title: const Text('Choose Photo from Gallery / Files'),
-                  onTap: () {
-                    final pickFuture = _visualSearchService.pickImageForSearch(
-                      ImageSource.gallery,
-                    );
-                    Navigator.pop(sheetContext);
-                    _startVisualSearch(
-                      ImageSource.gallery,
-                      preTriggeredPick: pickFuture,
-                    );
-                  },
-                ),
-              ],
-            ),
-          ),
-        );
-      },
-    );
   }
 
   @override
@@ -657,7 +448,7 @@ class _HomeScreenState extends State<HomeScreen>
             },
             onClear: _clearHomeSearch,
             onVoiceTap: _handleVoiceSearch,
-            onVisualSearchTap: _showVisualSearchOptions,
+            onVisualSearchTap: _openVisualCamera,
             visualSearchLoading: _visualSearchLoading,
           ),
           // Animated / Interactive Voice AI Hint Prompt Bar
