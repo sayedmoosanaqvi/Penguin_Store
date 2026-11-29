@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:http_parser/http_parser.dart';
@@ -61,12 +62,31 @@ class VisualSearchService {
     }
   }
 
-  /// Step 1: Pick an image from camera or gallery with fast client-side
-  /// resizing (1024px max dimension) before showing any blocking dialog.
+  /// Step 1: Pick an image from camera or gallery.
+  /// On Flutter Web (`kIsWeb`), uses `FilePicker.pickFile` directly on bytes so
+  /// desktop/mobile browsers never silently drop `ImageSource.camera` or lose
+  /// file-dialog user-gesture activation.
   Future<PickedSearchImage?> pickImageForSearch(ImageSource source) async {
+    if (kIsWeb) {
+      try {
+        final picked = await FilePicker.pickFile(
+          type: FileType.custom,
+          allowedExtensions: const ['jpg', 'jpeg', 'png', 'webp', 'gif', 'avif'],
+        );
+        if (picked == null) return null;
+        final bytes = await picked.xFile.readAsBytes();
+        if (bytes.isEmpty) return null;
+        final filename =
+            picked.name.trim().isNotEmpty ? picked.name.trim() : 'upload.jpg';
+        return PickedSearchImage(bytes: bytes, filename: filename);
+      } catch (e) {
+        debugPrint('Web FilePicker visual search fallback to ImagePicker: $e');
+      }
+    }
+
     try {
       final XFile? image = await _picker.pickImage(
-        source: source,
+        source: kIsWeb ? ImageSource.gallery : source,
         maxWidth: 1024,
         maxHeight: 1024,
         imageQuality: 90,

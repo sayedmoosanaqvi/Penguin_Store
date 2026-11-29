@@ -35,6 +35,8 @@ class ProductUpdate(BaseModel):
     discount_percent: Optional[int] = Field(default=None, ge=0, le=95)
     is_featured: Optional[bool] = None
     stock: Optional[int] = Field(default=None, ge=0, le=1_000_000)
+    fulfillment_type: Optional[str] = Field(default=None, max_length=32)
+    is_active: Optional[bool] = None
 
 
 class Product(ProductBase):

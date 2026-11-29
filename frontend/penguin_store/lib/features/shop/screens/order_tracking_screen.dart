@@ -17,6 +17,7 @@ import 'package:penguin_store/features/shop/providers/cart_provider.dart';
 import 'package:penguin_store/features/shop/providers/currency_provider.dart';
 import 'package:penguin_store/features/shop/services/commerce_service.dart';
 import 'package:penguin_store/features/shop/services/product_service.dart';
+import 'package:penguin_store/features/shop/services/stripe_payment_service.dart';
 import 'package:penguin_store/features/shop/widgets/custom_toast.dart';
 
 class OrderTrackingScreen extends StatefulWidget {
@@ -30,12 +31,14 @@ class OrderTrackingScreen extends StatefulWidget {
 
 class _OrderTrackingScreenState extends State<OrderTrackingScreen> {
   final CommerceService _commerceService = CommerceService();
+  final TextEditingController _orderSearchController = TextEditingController();
   bool _isLoading = true;
   bool _isLoadingRfqs = true;
   int? _reorderingOrderId;
   List<dynamic> _orders = [];
   List<Map<String, dynamic>> _rfqs = [];
   String? _errorMessage;
+  String _searchFilter = '';
 
   String get _effectiveEmail {
     final fromWidget = widget.customerEmail.trim();
@@ -46,10 +49,18 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> {
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      await context.read<AuthProvider>().ensureInitialized();
+      if (!mounted) return;
       _fetchOrderHistory();
       _fetchMyRfqs();
     });
+  }
+
+  @override
+  void dispose() {
+    _orderSearchController.dispose();
+    super.dispose();
   }
 
   Future<void> _fetchMyRfqs() async {
@@ -427,14 +438,31 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> {
   }
 
   Future<void> _fetchOrderHistory() async {
+    final auth = context.read<AuthProvider>();
+    await auth.ensureInitialized();
+    if (!mounted) return;
+
+    // Auto-reconcile any unverified Stripe session saved in SharedPreferences!
+    final recovered = await StripePaymentService.recoverPendingSessionIfAny();
+    if (recovered != null && recovered['paid'] == true && mounted) {
+      await context.read<CartProvider>().clearLocalAndSync();
+    }
+    if (!mounted) return;
+
     final cleanEmail = _effectiveEmail;
-    if (cleanEmail.isEmpty) {
+    if (!auth.isAuthenticated && cleanEmail.isEmpty) {
       setState(() {
         _orders = [];
+        _errorMessage = null;
         _isLoading = false;
       });
       return;
     }
+
+    setState(() {
+      _isLoading = true;
+      _errorMessage = null;
+    });
 
     try {
       final token = (await SecureStorageService.getToken())?.trim();
@@ -443,14 +471,38 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> {
         if (token != null && token.isNotEmpty) 'Authorization': 'Bearer $token',
       };
 
-      final response = await http
-          .get(
-            Uri.parse(
-              '${ApiConfig.baseUrl}/api/orders/history/${Uri.encodeComponent(cleanEmail)}',
-            ),
-            headers: headers,
-          )
-          .timeout(const Duration(seconds: 25));
+      http.Response response;
+      if (token != null &&
+          token.isNotEmpty &&
+          (widget.customerEmail.trim().isEmpty ||
+              widget.customerEmail.trim().toLowerCase() ==
+                  (auth.userEmail ?? '').trim().toLowerCase())) {
+        response = await http
+            .get(
+              Uri.parse('${ApiConfig.baseUrl}/api/v1/orders/my'),
+              headers: headers,
+            )
+            .timeout(const Duration(seconds: 25));
+        if (response.statusCode == 404 && cleanEmail.isNotEmpty) {
+          response = await http
+              .get(
+                Uri.parse(
+                  '${ApiConfig.baseUrl}/api/orders/history/${Uri.encodeComponent(cleanEmail)}',
+                ),
+                headers: headers,
+              )
+              .timeout(const Duration(seconds: 25));
+        }
+      } else {
+        response = await http
+            .get(
+              Uri.parse(
+                '${ApiConfig.baseUrl}/api/orders/history/${Uri.encodeComponent(cleanEmail)}',
+              ),
+              headers: headers,
+            )
+            .timeout(const Duration(seconds: 25));
+      }
 
       if (!mounted) return;
 
@@ -550,6 +602,49 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> {
         ),
       );
     }
+    final auth = context.watch<AuthProvider>();
+    if (!auth.isAuthenticated && _effectiveEmail.isEmpty) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(28),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 420),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  Icons.lock_person_outlined,
+                  size: 56,
+                  color: colors.primary,
+                ),
+                const SizedBox(height: 14),
+                Text(
+                  'Sign In to Track Your Orders',
+                  style: TextStyle(
+                    color: colors.onSurface,
+                    fontSize: 18,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  'Log in to view live shipment milestones, verified Stripe & COD receipts, and one-tap reorders.',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: colors.onSurfaceVariant, fontSize: 13),
+                ),
+                const SizedBox(height: 18),
+                FilledButton.icon(
+                  onPressed: () => context.push('/login'),
+                  icon: const Icon(Icons.login_rounded, size: 18),
+                  label: const Text('Sign In to Penguin Store'),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
     if (_orders.isEmpty) {
       return Center(
         child: Padding(
@@ -577,61 +672,204 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> {
                 textAlign: TextAlign.center,
                 style: TextStyle(color: colors.onSurfaceVariant, fontSize: 13),
               ),
+              const SizedBox(height: 16),
+              OutlinedButton.icon(
+                onPressed: _fetchOrderHistory,
+                icon: const Icon(Icons.refresh_rounded, size: 17),
+                label: const Text('Refresh Orders'),
+              ),
             ],
           ),
         ),
       );
     }
 
-    return ListView.builder(
-      padding: const EdgeInsets.all(16),
-      itemCount: _orders.length,
-      itemBuilder: (context, index) {
-        final order = _orders[index] as Map;
-        final orderId = (order['order_id'] as num?)?.toInt();
-        final isReordering = _reorderingOrderId == orderId;
-        final totalAmount = (order['total_amount'] as num?)?.toDouble() ?? 0.0;
+    final q = _searchFilter.trim().toLowerCase();
+    final filteredOrders = q.isEmpty
+        ? _orders
+        : _orders.where((raw) {
+            if (raw is! Map) return false;
+            final oid = (raw['order_id'] ?? '').toString().toLowerCase();
+            final oNum = (raw['order_number'] ?? '').toString().toLowerCase();
+            final itemsTxt = ((raw['items'] as List?) ?? const [])
+                .map((it) => it is Map ? (it['product_name'] ?? '').toString() : '')
+                .join(' ')
+                .toLowerCase();
+            return oid.contains(q) || oNum.contains(q) || itemsTxt.contains(q);
+          }).toList();
 
-        return FadeSlideIn.staggered(
-          index: index,
-          child: Card(
-            color: colors.surface,
-            margin: const EdgeInsets.only(bottom: 16),
-            child: Padding(
-              padding: const EdgeInsets.all(16),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      Text(
-                        'Order #${order['order_id']}',
-                        style: TextStyle(
-                          color: colors.onSurface,
-                          fontWeight: FontWeight.w800,
-                          fontSize: 16,
-                        ),
-                      ),
-                      Text(
-                        currency.format(totalAmount),
-                        style: TextStyle(
-                          color: colors.primary,
-                          fontWeight: FontWeight.w900,
-                          fontSize: 16.5,
-                        ),
-                      ),
-                    ],
+    return RefreshIndicator(
+      onRefresh: _fetchOrderHistory,
+      child: ListView.builder(
+        padding: const EdgeInsets.all(16),
+        itemCount: filteredOrders.length + 1,
+        itemBuilder: (context, index) {
+          if (index == 0) {
+            return Padding(
+              padding: const EdgeInsets.only(bottom: 14),
+              child: TextField(
+                controller: _orderSearchController,
+                onChanged: (val) => setState(() => _searchFilter = val),
+                decoration: InputDecoration(
+                  hintText: 'Search by Order ID (e.g. 5001) or product name...',
+                  prefixIcon: const Icon(Icons.search_rounded, size: 20),
+                  suffixIcon: _searchFilter.isNotEmpty
+                      ? IconButton(
+                          icon: const Icon(Icons.clear_rounded, size: 18),
+                          onPressed: () {
+                            _orderSearchController.clear();
+                            setState(() => _searchFilter = '');
+                          },
+                        )
+                      : null,
+                  filled: true,
+                  fillColor: colors.surface,
+                  contentPadding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 11,
                   ),
-                  const SizedBox(height: 6),
-                  Text(
-                    'Shipped to: ${order['shipping_address']}, ${order['city']}',
-                    style: TextStyle(
-                      color: colors.onSurfaceVariant,
-                      fontSize: 12.5,
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                ),
+              ),
+            );
+          }
+
+          final order = filteredOrders[index - 1] as Map;
+          final orderId = (order['order_id'] as num?)?.toInt();
+          final isReordering = _reorderingOrderId == orderId;
+          final totalAmount = (order['total_amount'] as num?)?.toDouble() ?? 0.0;
+          final payMethod =
+              (order['payment_method'] ?? 'COD').toString().toUpperCase();
+          final orderStatus = (order['status'] ?? 'Confirmed').toString();
+          final isStripePaid = payMethod == 'STRIPE';
+
+          int activeStage = 0;
+          final stLow = orderStatus.toLowerCase();
+          if (stLow.contains('deliver')) {
+            activeStage = 3;
+          } else if (stLow.contains('ship') || stLow.contains('dispatch')) {
+            activeStage = 2;
+          } else if (stLow.contains('process') || stLow.contains('pack')) {
+            activeStage = 1;
+          }
+
+          return FadeSlideIn.staggered(
+            index: index - 1,
+            child: Card(
+              color: colors.surface,
+              margin: const EdgeInsets.only(bottom: 16),
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 6,
+                      alignment: WrapAlignment.spaceBetween,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              'Order #${order['order_id']}',
+                              style: TextStyle(
+                                color: colors.onSurface,
+                                fontWeight: FontWeight.w800,
+                                fontSize: 16,
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                                vertical: 3,
+                              ),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFF10B981)
+                                    .withValues(alpha: 0.14),
+                                borderRadius: BorderRadius.circular(8),
+                              ),
+                              child: Text(
+                                isStripePaid ? 'PAID • STRIPE' : 'CONFIRMED • COD',
+                                style: const TextStyle(
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.w900,
+                                  color: Color(0xFF10B981),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        Text(
+                          currency.format(totalAmount),
+                          style: TextStyle(
+                            color: colors.primary,
+                            fontWeight: FontWeight.w900,
+                            fontSize: 16.5,
+                          ),
+                        ),
+                      ],
                     ),
-                  ),
-                  const Divider(height: 20),
+                    const SizedBox(height: 6),
+                    Text(
+                      'Shipped to: ${order['shipping_address']}, ${order['city']} • Status: $orderStatus',
+                      style: TextStyle(
+                        color: colors.onSurfaceVariant,
+                        fontSize: 12.5,
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    Row(
+                      children: List.generate(4, (stepIdx) {
+                        const labels = [
+                          'Confirmed',
+                          'Processing',
+                          'Shipped',
+                          'Delivered',
+                        ];
+                        final reached = stepIdx <= activeStage;
+                        final c = reached
+                            ? const Color(0xFF10B981)
+                            : colors.outlineVariant;
+                        return Expanded(
+                          child: Padding(
+                            padding: EdgeInsets.only(right: stepIdx < 3 ? 6 : 0),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Container(
+                                  height: 4,
+                                  decoration: BoxDecoration(
+                                    color: c,
+                                    borderRadius: BorderRadius.circular(99),
+                                  ),
+                                ),
+                                const SizedBox(height: 4),
+                                Text(
+                                  labels[stepIdx],
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 10.5,
+                                    fontWeight: reached
+                                        ? FontWeight.w800
+                                        : FontWeight.w500,
+                                    color: reached
+                                        ? colors.onSurface
+                                        : colors.onSurfaceVariant,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        );
+                      }),
+                    ),
+                    const Divider(height: 20),
                   ...((order['items'] as List? ?? []).map((item) {
                     final isDropship = item['fulfillment_type'] == 'DROPSHIP';
                     final badgeColor = isDropship
@@ -732,7 +970,8 @@ class _OrderTrackingScreenState extends State<OrderTrackingScreen> {
             ),
           ),
         );
-      },
+        },
+      ),
     );
   }
 

@@ -107,25 +107,17 @@ router = APIRouter(
 
 
 # ---------------------------------------------------------------------------
-# Supabase
+# Supabase (Thread-safe HTTP/1.1 proxy)
 # ---------------------------------------------------------------------------
 
-supabase_url: str | None = os.getenv("SUPABASE_URL")
+class _VisualSupabaseProxy:
+    def __getattr__(self, name: str) -> Any:
+        from app.core.supabase_rest import get_supabase_client
 
-supabase_key: str | None = (
-    os.getenv("SUPABASE_SERVICE_KEY")
-    or os.getenv("SUPABASE_KEY")
-)
+        return getattr(get_supabase_client(), name)
 
-if not supabase_url or not supabase_key:
-    raise ValueError(
-        "Supabase URL or Key is missing from environment variables."
-    )
 
-supabase: Client = create_client(
-    supabase_url,
-    supabase_key,
-)
+supabase: Any = _VisualSupabaseProxy()
 
 
 # ---------------------------------------------------------------------------
@@ -555,6 +547,259 @@ def _format_visual_match_reason(
     return " • ".join(parts)
 
 
+def analyze_image_with_groq_vision(
+    light_info: dict[str, Any],
+    catalog_categories: list[str],
+) -> dict[str, Any]:
+    """Analyze an uploaded product photo via Groq Vision (`qwen/qwen3.8-27b` primary + fallback).
+
+    Uses 0 MB local neural RAM (safe on Render 512 MB free tier) and gracefully degrades to
+    deterministic color/category heuristics if Groq API is unreachable or unconfigured.
+    """
+    import json
+    import re
+    import httpx
+
+    dominant_color = str(light_info.get("dominant_color") or "").strip().lower()
+    fallback_payload: dict[str, Any] = {
+        "detected_label": f"{dominant_color.title()} Product".strip() if dominant_color else "Catalog Item",
+        "detected_category": "",
+        "keywords": [dominant_color] if dominant_color else [],
+        "dominant_color": dominant_color,
+        "vision_engine": "heuristic_fallback",
+        "is_recognizable_product": not bool(light_info.get("is_blank_or_noise")),
+    }
+
+    api_key = (settings.GROQ_API_KEY or os.getenv("GROQ_API_KEY", "")).strip()
+    data_url = str(light_info.get("data_url") or "")
+    if not api_key or not data_url or light_info.get("is_blank_or_noise"):
+        return fallback_payload
+
+    cats_hint = ", ".join(sorted({c for c in catalog_categories if c})[:20])
+    prompt_text = (
+        "You are an e-commerce visual search classifier for Penguin Store. "
+        "Inspect the uploaded product photo and respond with ONLY a valid JSON object "
+        "(no markdown fences) containing:\n"
+        '{"detected_label": "<concise 2-5 word product name>", '
+        f'"detected_category": "<best matching store category from [{cats_hint}] or empty>", '
+        '"keywords": ["<4 to 8 lowercase search keywords, item type, material, brand cues, synonyms>"], '
+        '"dominant_color": "<primary color>", '
+        '"is_recognizable_product": true}'
+    )
+
+    candidate_models: list[str] = []
+    for m in (
+        settings.GROQ_VISION_MODEL,
+        "qwen/qwen3.8-27b",
+        "meta-llama/llama-4-scout-17b-16e-instruct",
+    ):
+        clean_m = (m or "").strip()
+        if clean_m and clean_m not in candidate_models:
+            candidate_models.append(clean_m)
+
+    for model_id in candidate_models:
+        try:
+            with httpx.Client(http2=False, timeout=httpx.Timeout(14.0, connect=5.0)) as client:
+                resp = client.post(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    headers={
+                        "Authorization": f"Bearer {api_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "model": model_id,
+                        "temperature": 0.1,
+                        "max_tokens": 240,
+                        "messages": [
+                            {
+                                "role": "user",
+                                "content": [
+                                    {"type": "text", "text": prompt_text},
+                                    {"type": "image_url", "image_url": {"url": data_url}},
+                                ],
+                            }
+                        ],
+                    },
+                )
+            if resp.status_code != 200:
+                logger.debug("Groq Vision model %s returned HTTP %s; trying fallback.", model_id, resp.status_code)
+                continue
+
+            content = (
+                ((resp.json().get("choices") or [{}])[0].get("message") or {}).get("content")
+                or ""
+            ).strip()
+            json_match = re.search(r"\{[\s\S]*\}", content)
+            parsed = json.loads(json_match.group(0) if json_match else content)
+            if not isinstance(parsed, dict):
+                continue
+
+            raw_kw = parsed.get("keywords") or []
+            kw_list = [
+                str(k).strip().lower()
+                for k in (raw_kw if isinstance(raw_kw, list) else [])
+                if str(k).strip()
+            ]
+            det_label = str(parsed.get("detected_label") or "").strip()
+            det_cat = str(parsed.get("detected_category") or "").strip()
+            det_color = str(parsed.get("dominant_color") or dominant_color).strip().lower()
+            if det_color and det_color not in kw_list:
+                kw_list.append(det_color)
+            for tok in re.findall(r"[a-z0-9]{3,}", det_label.lower()):
+                if tok not in kw_list:
+                    kw_list.append(tok)
+
+            return {
+                "detected_label": det_label or fallback_payload["detected_label"],
+                "detected_category": det_cat,
+                "keywords": kw_list[:12],
+                "dominant_color": det_color,
+                "vision_engine": model_id,
+                "is_recognizable_product": bool(parsed.get("is_recognizable_product", True)),
+            }
+        except Exception as exc:
+            logger.debug("Groq Vision call failed on %s: %s", model_id, exc)
+            continue
+
+    return fallback_payload
+
+
+def rank_visual_candidates_low_ram(
+    image_bytes: bytes,
+    limit: int = 6,
+    preloaded_products: list[dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Render 512 MB safe visual search pipeline using Groq Vision + Supabase RRF."""
+    import re
+    from app.core.supabase_rest import (
+        fetch_3d_catalog_ids_https,
+        fetch_products_https,
+        is_product_active_row,
+        search_products_hybrid_https,
+    )
+    from app.vector_service import inspect_query_image_lightweight
+
+    light_info = inspect_query_image_lightweight(image_bytes)
+    if light_info.get("is_blank_or_noise"):
+        return [], {
+            **light_info,
+            "detected_label": None,
+            "detected_category": None,
+            "vision_engine": "quality_gate",
+        }
+
+    source_rows = preloaded_products if preloaded_products is not None else fetch_products_https()
+    active_products = [
+        _sanitize_public_product(p)
+        for p in source_rows
+        if isinstance(p, dict) and is_product_active_row(p)
+    ]
+    in_stock_products = [
+        p for p in active_products if int(p.get("stock") if p.get("stock") is not None else 50) > 0
+    ] or active_products
+
+    if not in_stock_products:
+        return [], {
+            **light_info,
+            "detected_label": None,
+            "detected_category": None,
+            "vision_engine": "empty_catalog",
+        }
+
+    categories = [str(p.get("category") or "") for p in in_stock_products]
+    vision = analyze_image_with_groq_vision(light_info, categories)
+    is_low_confidence_sketch = not bool(vision.get("is_recognizable_product", True))
+
+    det_label = str(vision.get("detected_label") or "").strip()
+    det_cat = str(vision.get("detected_category") or "").strip()
+    det_family = _category_family(det_cat or det_label)
+    keywords = [str(k).lower() for k in (vision.get("keywords") or []) if str(k).strip()]
+    dom_color = str(vision.get("dominant_color") or "").lower()
+    ids_3d = set(fetch_3d_catalog_ids_https())
+
+    # Hybrid text retrieval ranks via RRF
+    combined_q = " ".join([det_label, *keywords[:5]]).strip()
+    hybrid_hits = (
+        search_products_hybrid_https(search=combined_q, limit=24) if combined_q else []
+    )
+    hybrid_rank_map = {
+        int(h["id"]): rank for rank, h in enumerate(hybrid_hits, start=1) if h.get("id")
+    }
+
+    scored: list[tuple[float, dict[str, Any]]] = []
+    label_tokens = set(re.findall(r"[a-z0-9]{3,}", det_label.lower()))
+    kw_tokens = {
+        tok
+        for kw in keywords
+        for tok in re.findall(r"[a-z0-9]{3,}", kw.lower())
+    } | label_tokens
+
+    for prod in in_stock_products:
+        pid = int(prod["id"])
+        hay = f"{prod.get('name', '')} {prod.get('category', '')} {prod.get('description', '')}".lower()
+        name_l = str(prod.get("name") or "").lower()
+        cat_l = str(prod.get("category") or "").lower()
+        prod_family = _category_family(cat_l)
+
+        score = 0.28
+        if det_cat and (det_cat.lower() in cat_l or cat_l in det_cat.lower()):
+            score += 0.26
+        elif det_family != "other" and prod_family == det_family:
+            score += 0.20
+
+        name_hits = sum(1 for t in kw_tokens if t in name_l)
+        desc_hits = sum(1 for t in kw_tokens if t in hay)
+        if kw_tokens:
+            score += min(0.28, name_hits * 0.11 + desc_hits * 0.04)
+
+        if dom_color and dom_color in hay:
+            score += 0.08
+
+        if pid in hybrid_rank_map:
+            rrf_bonus = 1.0 / (12.0 + hybrid_rank_map[pid])
+            score += min(0.16, rrf_bonus * 1.8)
+
+        if pid in ids_3d:
+            score += 0.015
+        score += min(0.03, float(prod.get("rating") or 0.0) * 0.006)
+
+        # If heuristic fallback or abstract/stylized sketch, cap at honest closest_alternatives tier
+        if (
+            vision.get("vision_engine") == "heuristic_fallback" and name_hits == 0
+        ) or is_low_confidence_sketch:
+            score = min(score, 0.52)
+
+        cal_score = round(float(max(0.32, min(0.96, score))), 4)
+        scored.append((cal_score, prod))
+
+    scored.sort(key=lambda item: item[0], reverse=True)
+    results: list[dict[str, Any]] = []
+    for cal_score, prod in scored[: max(1, limit)]:
+        tier, match_label = classify_visual_confidence(cal_score)
+        results.append(
+            {
+                "score": cal_score,
+                "raw_score": cal_score,
+                "confidence_tier": tier,
+                "match_label": match_label,
+                "match_reason": _format_visual_match_reason(
+                    display_score=cal_score,
+                    match_label=match_label,
+                    product=prod,
+                ),
+                "product": prod,
+            }
+        )
+
+    return results, {
+        **light_info,
+        "detected_label": det_label or (results[0]["product"]["name"] if results else None),
+        "detected_category": det_cat or (results[0]["product"]["category"] if results else None),
+        "keywords": keywords,
+        "vision_engine": vision.get("vision_engine", "groq_vision_rrf"),
+    }
+
+
 def _rank_and_filter_matches(
     embed_result: dict[str, Any],
     limit: int = 6,
@@ -800,64 +1045,60 @@ async def visual_product_search(
             require_extension=False,
         )
 
-        # 3. Analyze image quality, deblur if needed, and compute embeddings
-        try:
-            embed_result = await run_in_threadpool(
-                analyze_and_embed_query,
-                image_bytes,
-            )
-            gc.collect()
+        # 3. Analyze image & rank catalog matches
+        # Default Render 512 MB safe mode uses Groq Vision (`qwen/qwen3.8-27b`) + Supabase RRF;
+        # when `ENABLE_LOCAL_RESNET_ONNX=true`, runs local 2048-D ResNet-50 + fallback to Groq Vision.
+        embed_result: dict[str, Any] = {}
+        scored_products: list[dict[str, Any]] = []
+        used_low_ram_vision = not settings.ENABLE_LOCAL_RESNET_ONNX
 
-        except ValueError as exc:
-            raise HTTPException(
-                status_code=400,
-                detail=str(exc),
-            ) from exc
+        if not used_low_ram_vision:
+            try:
+                embed_result = await run_in_threadpool(
+                    analyze_and_embed_query,
+                    image_bytes,
+                )
+                gc.collect()
+                primary_vector = embed_result.get("primary_vector") or []
+                if len(primary_vector) == 2048:
+                    scored_products = await run_in_threadpool(
+                        _rank_and_filter_matches,
+                        embed_result,
+                        6,
+                    )
+                else:
+                    used_low_ram_vision = True
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=400,
+                    detail=str(exc),
+                ) from exc
+            except Exception as exc:
+                logger.warning(
+                    "Local ONNX visual search unavailable (%s); falling back to Groq Vision + RRF.",
+                    exc,
+                )
+                used_low_ram_vision = True
 
-        except RuntimeError as exc:
-            logger.exception(
-                "Image vector generation failed: %s",
-                exc,
-            )
-
-            raise HTTPException(
-                status_code=503,
-                detail=(
-                    "Visual search is temporarily unavailable."
-                ),
-            ) from exc
-
-        # 4. Final vector validation
-        primary_vector = embed_result.get("primary_vector") or []
-        if len(primary_vector) != 2048:
-            logger.error(
-                "Invalid image vector dimension: %d",
-                len(primary_vector),
-            )
-
-            raise HTTPException(
-                status_code=503,
-                detail=(
-                    "Visual search returned an invalid embedding."
-                ),
-            )
-
-        # 5. Fast catalog similarity search & threshold filtering
-        try:
-            scored_products = await run_in_threadpool(
-                _rank_and_filter_matches,
-                embed_result,
-                6,
-            )
-        except Exception as exc:
-            logger.exception(
-                "Visual catalog search failed: %s",
-                exc,
-            )
-            raise HTTPException(
-                status_code=503,
-                detail="Product search is temporarily unavailable.",
-            ) from exc
+        if used_low_ram_vision:
+            try:
+                scored_products, embed_result = await run_in_threadpool(
+                    rank_visual_candidates_low_ram,
+                    image_bytes,
+                    6,
+                )
+                gc.collect()
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=400,
+                    detail=str(exc),
+                ) from exc
+            except Exception as exc:
+                logger.exception("Low-RAM visual search failed: %s", exc)
+                raise HTTPException(
+                    status_code=503,
+                    detail="Visual search is temporarily unavailable.",
+                ) from exc
 
         elapsed_ms = round((time.perf_counter() - started_at) * 1000, 1)
         is_blank = bool(embed_result.get("is_blank_or_noise", False))
@@ -876,9 +1117,12 @@ async def visual_product_search(
             is_blank_or_noise=is_blank,
         )
         detected_category = (
-            scored_products[0]["product"].get("category")
-            if has_results
-            else None
+            embed_result.get("detected_category")
+            or (scored_products[0]["product"].get("category") if has_results else None)
+        )
+        detected_label = (
+            embed_result.get("detected_label")
+            or (scored_products[0]["product"].get("name") if has_results else None)
         )
 
         top5_slice = scored_products[:5]
@@ -917,7 +1161,12 @@ async def visual_product_search(
                 "is_blurry": embed_result.get("is_blurry", False),
                 "was_deblurred": embed_result.get("was_deblurred", False),
                 "is_blank_or_noise": is_blank,
+                "detected_label": detected_label,
                 "detected_category": detected_category,
+                "vision_engine": embed_result.get(
+                    "vision_engine",
+                    "resnet50_onnx" if not used_low_ram_vision else "groq_vision_rrf",
+                ),
                 "search_time_ms": elapsed_ms,
             },
         }

@@ -17,6 +17,7 @@ from starlette.concurrency import run_in_threadpool
 from app.core.concurrency import BoundedLRUDict
 
 _STRIPE_IDEMPOTENCY_CACHE: BoundedLRUDict[dict] = BoundedLRUDict(max_size=512, ttl_seconds=86400)
+from typing import Any, List, Optional
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
@@ -26,7 +27,7 @@ from app.models import (
     User,
     PremiumSubscription,
 )
-from app.security import get_current_user
+from app.security import get_current_user, get_optional_current_user
 from app.adapters.supplier_adapter import DummyJSONAdapter
 
 load_dotenv()
@@ -59,8 +60,23 @@ router = APIRouter(tags=["Stripe Checkout"])
 
 class PaymentRequest(BaseModel):
     currency: str = "usd"
-    order_id: int
+    order_id: Optional[int] = None
     frontend_origin: str | None = None
+    # Optional 1-step pre-order creation fields if caller posts cart + shipping directly
+    customer_name: Optional[str] = None
+    customer_email: Optional[str] = None
+    shipping_address: Optional[str] = None
+    city: Optional[str] = None
+    state_province: Optional[str] = "Punjab"
+    country: Optional[str] = "Pakistan"
+    postal_code: Optional[str] = None
+    promo_code: Optional[str] = None
+    items: Optional[List[dict[str, Any]]] = None
+
+
+class VerifySessionBody(BaseModel):
+    session_id: Optional[str] = None
+    order_id: Optional[int] = None
 
 
 class SubscriptionCheckoutRequest(BaseModel):
@@ -379,6 +395,7 @@ def create_payment_intent(data: PaymentRequest):
 def create_checkout_session(
     data: PaymentRequest,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key", max_length=128),
+    current_user: Optional[User] = Depends(get_optional_current_user),
 ):
     require_stripe()
 
@@ -390,13 +407,55 @@ def create_checkout_session(
 
     frontend = resolve_frontend_url(data.frontend_origin)
 
-    from app.routers.orders import generate_order_receipt_token, get_order_record
+    from app.routers.orders import (
+        CartItem,
+        CheckoutRequest,
+        _execute_checkout_sync,
+        attach_stripe_session_to_order_sync,
+        generate_order_receipt_token,
+        get_order_record,
+    )
 
-    order_record = get_order_record(data.order_id)
+    resolved_order_id = data.order_id
+    if resolved_order_id is None:
+        if not data.items:
+            raise HTTPException(
+                status_code=400,
+                detail="Provide either an existing order_id or cart items to create a Stripe Checkout Session.",
+            )
+        clean_email = (
+            (data.customer_email or (current_user.email if current_user else "") or "")
+            .strip()
+            .lower()
+        )
+        if "@" not in clean_email:
+            raise HTTPException(status_code=422, detail="Enter a valid customer email address.")
+        parsed_items = [CartItem(**it) for it in data.items]
+        pre_req = CheckoutRequest(
+            customer_name=(data.customer_name or "Valued Customer").strip(),
+            customer_email=clean_email,
+            shipping_address=(data.shipping_address or "Standard Delivery").strip(),
+            city=(data.city or "Lahore").strip(),
+            state_province=(data.state_province or "Punjab").strip(),
+            country=(data.country or "Pakistan").strip(),
+            postal_code=(data.postal_code or "54000").strip(),
+            promo_code=data.promo_code,
+            currency_code="USD",
+            payment_method="STRIPE",
+            items=parsed_items,
+        )
+        _, _, resolved_order_id = _execute_checkout_sync(
+            pre_req,
+            clean_email,
+            clean_idem or None,
+            current_user.id if current_user is not None else None,
+        )
+
+    order_record = get_order_record(resolved_order_id)
     if not order_record:
         raise HTTPException(
             status_code=404,
-            detail=f"Order #{data.order_id} not found.",
+            detail=f"Order #{resolved_order_id} not found.",
         )
 
     total_usd = float(order_record.get("total_amount") or 0.0)
@@ -420,14 +479,19 @@ def create_checkout_session(
     summary_desc = (
         " • ".join(item_descriptions)
         if item_descriptions
-        else f"Penguin Store Order #{data.order_id}"
+        else f"Penguin Store Order #{resolved_order_id}"
     )
     if order_record.get("promo_code"):
         summary_desc += f" [Promo: {order_record['promo_code']}]"
 
     customer_email = str(order_record.get("customer_email") or "").strip() or None
+    user_id_str = str(
+        order_record.get("user_id")
+        or (current_user.id if current_user is not None else "")
+        or ""
+    )
     receipt_token = (
-        generate_order_receipt_token(data.order_id, customer_email)
+        generate_order_receipt_token(resolved_order_id, customer_email)
         if customer_email
         else ""
     )
@@ -436,12 +500,13 @@ def create_checkout_session(
         create_kwargs = {
             "payment_method_types": ["card"],
             "customer_email": customer_email,
+            "client_reference_id": str(resolved_order_id),
             "line_items": [
                 {
                     "price_data": {
                         "currency": "usd",
                         "product_data": {
-                            "name": f"Penguin Store Order #{data.order_id}",
+                            "name": f"Penguin Store Order #{resolved_order_id}",
                             "description": summary_desc[:450],
                         },
                         "unit_amount": amount_cents,
@@ -453,25 +518,34 @@ def create_checkout_session(
             "success_url": (
                 f"{frontend}/#/checkout-success"
                 f"?session_id={{CHECKOUT_SESSION_ID}}"
-                f"&order_id={data.order_id}"
+                f"&order_id={resolved_order_id}"
                 f"&receipt_token={receipt_token}"
             ),
-            "cancel_url": f"{frontend}/#/checkout-cancel?order_id={data.order_id}",
+            "cancel_url": f"{frontend}/#/checkout-cancel?order_id={resolved_order_id}",
             "metadata": {
-                "internal_order_id": str(data.order_id),
+                "order_id": str(resolved_order_id),
+                "internal_order_id": str(resolved_order_id),
+                "user_id": user_id_str,
                 "customer_email": customer_email or "",
             },
         }
         if clean_idem:
-            create_kwargs["idempotency_key"] = f"ps-checkout-{data.order_id}-{clean_idem}"
+            create_kwargs["idempotency_key"] = f"ps-checkout-{resolved_order_id}-{clean_idem}"
 
         session = stripe.checkout.Session.create(**create_kwargs)
+
+        # Persist stripe_session_id onto the pending order BEFORE redirect!
+        attach_stripe_session_to_order_sync(
+            resolved_order_id,
+            str(session.id),
+            _stripe_id(getattr(session, "payment_intent", None)),
+        )
 
         resp_payload = {
             "url": session.url,
             "checkout_url": session.url,
             "session_id": session.id,
-            "order_id": data.order_id,
+            "order_id": resolved_order_id,
             "receipt_token": receipt_token,
         }
         if clean_idem:
@@ -645,67 +719,25 @@ def create_premium_billing_portal(
         )
 
 
-# Verify Stripe Checkout session & finalize order + email idempotently (Phase 2.1)
+# Verify Stripe Checkout session & finalize order + cart clear + email idempotently
 @router.get("/api/payments/checkout-status")
 @router.get("/api/v1/stripe/verify-session/{session_id}")
+@router.post("/api/v1/stripe/verify-session/{session_id}")
 async def verify_stripe_checkout_session(
     session_id: str,
     order_id: int | None = None,
 ):
     require_stripe()
 
+    from app.routers.orders import fulfill_stripe_session
+
     try:
-        session = await run_in_threadpool(stripe.checkout.Session.retrieve, session_id)
-
-        if session.mode != "payment":
-            raise HTTPException(
-                status_code=400,
-                detail="Not a product payment session.",
-            )
-
-        is_paid = session.payment_status == "paid"
-        metadata = session.get("metadata") or {}
-        resolved_order_id = order_id
-        if resolved_order_id is None and metadata.get("internal_order_id"):
-            try:
-                resolved_order_id = int(metadata["internal_order_id"])
-            except (TypeError, ValueError):
-                resolved_order_id = None
-
-        order_record = None
-        if is_paid and resolved_order_id is not None:
-            from app.routers.orders import finalize_paid_stripe_order
-
-            order_record = await finalize_paid_stripe_order(
-                order_id=resolved_order_id,
-                session_id=session_id,
-            )
-        elif resolved_order_id is not None:
-            from app.routers.orders import get_order_record
-
-            order_record = await run_in_threadpool(get_order_record, resolved_order_id)
-
-        receipt_token = ""
-        if order_record and resolved_order_id is not None:
-            from app.routers.orders import generate_order_receipt_token
-
-            ord_email = str(order_record.get("customer_email") or "").strip()
-            if ord_email:
-                receipt_token = generate_order_receipt_token(resolved_order_id, ord_email)
-
-        return {
-            "session_id": session_id,
-            "order_id": resolved_order_id,
-            "receipt_token": receipt_token,
-            "payment_status": session.payment_status,
-            "checkout_status": session.status,
-            "paid": is_paid,
-            "order": order_record,
-        }
-
+        return await fulfill_stripe_session(
+            session_id=session_id,
+            order_id=order_id,
+        )
     except HTTPException:
         raise
-
     except stripe.error.StripeError:
         raise HTTPException(
             status_code=400,
@@ -713,25 +745,69 @@ async def verify_stripe_checkout_session(
         )
 
 
-async def _fulfill_paid_order(session_data):
-    metadata = session_data.get("metadata") or {}
-    order_id = metadata.get("internal_order_id")
-    session_id = session_data.get("id") or ""
+@router.get("/api/v1/stripe/verify-session")
+@router.post("/api/v1/stripe/verify-session")
+async def verify_stripe_checkout_session_query_or_body(
+    session_id: str | None = None,
+    order_id: int | None = None,
+    body: VerifySessionBody | None = None,
+):
+    require_stripe()
 
-    if not order_id:
-        logger.error("Product webhook missing order ID.")
-        return False
+    eff_sid = (session_id or (body.session_id if body else "") or "").strip()
+    eff_oid = order_id if order_id is not None else (body.order_id if body else None)
+    if not eff_sid:
+        raise HTTPException(status_code=400, detail="Missing Stripe session_id.")
+
+    from app.routers.orders import fulfill_stripe_session
 
     try:
-        from app.routers.orders import finalize_paid_stripe_order
-
-        record = await finalize_paid_stripe_order(
-            order_id=int(order_id),
-            session_id=str(session_id),
+        return await fulfill_stripe_session(
+            session_id=eff_sid,
+            order_id=eff_oid,
         )
-        return record is not None
+    except HTTPException:
+        raise
+    except stripe.error.StripeError:
+        raise HTTPException(
+            status_code=400,
+            detail="Unable to verify checkout session.",
+        )
+
+
+@router.post("/api/v1/stripe/cancel-order/{order_id}")
+@router.post("/api/stripe/cancel-order/{order_id}")
+async def cancel_stripe_pending_order(order_id: int):
+    """Mark an unpaid `pending_payment` Stripe draft as `cancelled` while keeping cart intact."""
+    from app.routers.orders import cancel_pending_stripe_order_sync
+
+    updated = await run_in_threadpool(cancel_pending_stripe_order_sync, int(order_id))
+    if updated is None:
+        raise HTTPException(status_code=404, detail=f"Order #{order_id} not found.")
+    return {
+        "status": "cancelled",
+        "order_id": int(order_id),
+        "cart_cleared": False,
+        "order": updated,
+    }
+
+
+async def _fulfill_paid_order(session_data):
+    metadata = session_data.get("metadata") or {}
+    raw_oid = metadata.get("order_id") or metadata.get("internal_order_id")
+    session_id = session_data.get("id") or ""
+
+    try:
+        from app.routers.orders import fulfill_stripe_session
+
+        res = await fulfill_stripe_session(
+            session_id=str(session_id),
+            order_id=int(raw_oid) if (raw_oid and str(raw_oid).isdigit()) else None,
+            session_obj=session_data,
+        )
+        return bool(res.get("order") is not None)
     except Exception:
-        logger.exception("Stripe webhook order fulfillment failed for order %s", order_id)
+        logger.exception("Stripe webhook order fulfillment failed for order %s", raw_oid)
         return False
 
 
@@ -858,7 +934,7 @@ async def stripe_webhook(request: Request):
                 }
 
             if mode == "payment":
-                if event_data.get("payment_status") != "paid":
+                if event_data.get("payment_status") not in ("paid", "no_payment_required"):
                     return {
                         "status": "payment_pending"
                     }
@@ -876,6 +952,15 @@ async def stripe_webhook(request: Request):
                 return {
                     "status": "order_fulfilled"
                 }
+
+        if event_type == "checkout.session.expired":
+            meta = event_data.get("metadata") or {}
+            exp_oid = meta.get("order_id") or meta.get("internal_order_id")
+            if exp_oid and str(exp_oid).isdigit():
+                from app.routers.orders import cancel_pending_stripe_order_sync
+
+                await run_in_threadpool(cancel_pending_stripe_order_sync, int(exp_oid))
+                return {"status": "order_cancelled"}
 
         if event_type in (
             "customer.subscription.created",

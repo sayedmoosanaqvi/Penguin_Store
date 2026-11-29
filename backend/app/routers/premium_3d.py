@@ -431,9 +431,17 @@ def get_product_3d_availability(
         }
 
     try:
-        exists = db.query(Product.id).filter(
-            Product.id == product_id
-        ).first()
+        from app.core.supabase_rest import _DELETED_PRODUCT_IDS
+        from app.repositories.product_repo import apply_active_product_filter
+
+        exists = (
+            apply_active_product_filter(
+                db.query(Product.id),
+                deleted_ids=_DELETED_PRODUCT_IDS,
+            )
+            .filter(Product.id == product_id)
+            .first()
+        )
 
         if exists is None:
             raise HTTPException(
@@ -626,6 +634,14 @@ def get_signed_model_url(
     db: Session = Depends(get_db),
 ):
     response.headers["Cache-Control"] = "no-store"
+
+    from app.core.supabase_rest import fetch_product_by_id_https
+
+    if fetch_product_by_id_https(product_id) is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Product not found.",
+        )
 
     asset = db.query(Product3DAsset).filter(
         Product3DAsset.id == model_id,
@@ -998,6 +1014,14 @@ def view_public_3d_showcase(
     )
 
     response.headers["Cache-Control"] = "no-store"
+
+    from app.core.supabase_rest import fetch_product_by_id_https
+
+    if fetch_product_by_id_https(product_id) is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Product not found.",
+        )
 
     showcase_enabled = (
         os.getenv(

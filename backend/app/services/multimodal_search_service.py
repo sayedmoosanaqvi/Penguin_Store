@@ -22,6 +22,8 @@ from app.core.supabase_rest import (
 from app.services.ai_telemetry_service import record_multimodal_search_metric
 from app.vector_service import analyze_and_embed_query
 
+_DEFAULT_ANALYZE_AND_EMBED_QUERY = analyze_and_embed_query
+
 logger = logging.getLogger(__name__)
 
 
@@ -168,52 +170,84 @@ def execute_multimodal_rrf_search(
 
     if image_bytes:
         try:
-            query_info = analyze_and_embed_query(image_bytes)
-            is_blank_or_noise = bool(query_info.get("is_blank_or_noise"))
-            analysis_info = {
-                "was_deblurred": bool(query_info.get("was_deblurred")),
-                "sharpness_score": query_info.get("sharpness_score"),
-                "is_blank_or_noise": is_blank_or_noise,
-            }
-            if not is_blank_or_noise:
-                catalog_prods, catalog_matrix = _catalog_cache.get_catalog()
-                if catalog_prods and catalog_matrix is not None:
-                    variant_vecs = query_info.get("variant_vectors") or [
-                        query_info["primary_vector"]
-                    ]
-                    variant_weights = query_info.get("variant_weights") or [
-                        1.0 for _ in variant_vecs
-                    ]
-                    best_raw: Optional[np.ndarray] = None
-                    for vec, w in zip(variant_vecs, variant_weights):
-                        q_arr = np.asarray(vec, dtype=np.float32)
-                        sims = catalog_matrix @ q_arr
-                        weighted = sims * float(0.95 + 0.05 * float(w))
-                        best_raw = (
-                            weighted
-                            if best_raw is None
-                            else np.maximum(best_raw, weighted)
-                        )
+            from app.core.config import settings
+            from app.routers.visual_search import rank_visual_candidates_low_ram
 
-                    if best_raw is not None:
-                        scored_vis: list[tuple[int, float]] = []
-                        for idx, cat_prod in enumerate(catalog_prods):
-                            pid = int(cat_prod["id"])
-                            if pid not in candidate_by_id:
-                                continue
-                            cal = _calibrate_display_score(
-                                float(best_raw[idx]),
-                                was_deblurred=bool(query_info.get("was_deblurred")),
-                                is_heavily_blurred=bool(
-                                    query_info.get("is_heavily_blurred")
-                                ),
+            use_vector_onnx = (
+                settings.ENABLE_LOCAL_RESNET_ONNX
+                or (analyze_and_embed_query is not _DEFAULT_ANALYZE_AND_EMBED_QUERY)
+            )
+            if not use_vector_onnx:
+                low_ram_matches, low_ram_info = rank_visual_candidates_low_ram(
+                    image_bytes,
+                    limit=max(24, limit * 2),
+                    preloaded_products=candidates,
+                )
+                is_blank_or_noise = bool(low_ram_info.get("is_blank_or_noise"))
+                analysis_info = {
+                    "was_deblurred": bool(low_ram_info.get("was_deblurred")),
+                    "sharpness_score": low_ram_info.get("sharpness_score"),
+                    "is_blank_or_noise": is_blank_or_noise,
+                    "detected_label": low_ram_info.get("detected_label"),
+                    "detected_category": low_ram_info.get("detected_category"),
+                    "vision_engine": low_ram_info.get("vision_engine", "groq_vision_rrf"),
+                }
+                if not is_blank_or_noise:
+                    rank_counter = 0
+                    for m in low_ram_matches:
+                        prod = m.get("product") or {}
+                        pid = int(prod.get("id") or 0)
+                        if pid in candidate_by_id:
+                            rank_counter += 1
+                            visual_ranks[pid] = rank_counter
+                            visual_scores[pid] = float(m.get("score") or 0.45)
+            else:
+                query_info = analyze_and_embed_query(image_bytes)
+                is_blank_or_noise = bool(query_info.get("is_blank_or_noise"))
+                analysis_info = {
+                    "was_deblurred": bool(query_info.get("was_deblurred")),
+                    "sharpness_score": query_info.get("sharpness_score"),
+                    "is_blank_or_noise": is_blank_or_noise,
+                }
+                if not is_blank_or_noise:
+                    catalog_prods, catalog_matrix = _catalog_cache.get_catalog()
+                    if catalog_prods and catalog_matrix is not None:
+                        variant_vecs = query_info.get("variant_vectors") or [
+                            query_info["primary_vector"]
+                        ]
+                        variant_weights = query_info.get("variant_weights") or [
+                            1.0 for _ in variant_vecs
+                        ]
+                        best_raw: Optional[np.ndarray] = None
+                        for vec, w in zip(variant_vecs, variant_weights):
+                            q_arr = np.asarray(vec, dtype=np.float32)
+                            sims = catalog_matrix @ q_arr
+                            weighted = sims * float(0.95 + 0.05 * float(w))
+                            best_raw = (
+                                weighted
+                                if best_raw is None
+                                else np.maximum(best_raw, weighted)
                             )
-                            scored_vis.append((pid, float(cal)))
 
-                        scored_vis.sort(key=lambda pair: pair[1], reverse=True)
-                        for rank_idx, (pid, cal_score) in enumerate(scored_vis, start=1):
-                            visual_ranks[pid] = rank_idx
-                            visual_scores[pid] = cal_score
+                        if best_raw is not None:
+                            scored_vis: list[tuple[int, float]] = []
+                            for idx, cat_prod in enumerate(catalog_prods):
+                                pid = int(cat_prod["id"])
+                                if pid not in candidate_by_id:
+                                    continue
+                                cal = _calibrate_display_score(
+                                    float(best_raw[idx]),
+                                    was_deblurred=bool(query_info.get("was_deblurred")),
+                                    is_heavily_blurred=bool(
+                                        query_info.get("is_heavily_blurred")
+                                    ),
+                                )
+                                scored_vis.append((pid, float(cal)))
+
+                            scored_vis.sort(key=lambda pair: pair[1], reverse=True)
+                            for rank_idx, (pid, cal_score) in enumerate(scored_vis, start=1):
+                                visual_ranks[pid] = rank_idx
+                                visual_scores[pid] = cal_score
         except ValueError:
             raise
         except Exception as exc:

@@ -7,6 +7,7 @@ import 'package:google_fonts/google_fonts.dart';
 import 'package:provider/provider.dart';
 
 import 'package:penguin_store/core/providers/voice_provider.dart';
+import 'package:penguin_store/features/shop/providers/auth_provider.dart';
 import 'package:penguin_store/features/shop/providers/cart_provider.dart';
 import 'package:penguin_store/features/shop/providers/currency_provider.dart';
 import 'package:penguin_store/features/shop/providers/product_provider.dart';
@@ -50,8 +51,20 @@ class _CheckoutSuccessScreenState extends State<CheckoutSuccessScreen> {
   }
 
   Future<void> _verifyAndLoadOrder() async {
-    final sessionId = widget.sessionId?.trim() ?? '';
-    final orderId = widget.orderId;
+    // Wait for saved JWT session rehydration after Stripe browser redirect BEFORE calling APIs!
+    await context.read<AuthProvider>().ensureInitialized();
+    if (!mounted) return;
+
+    final extracted = StripePaymentService.extractRedirectParams(
+      routeSessionId: widget.sessionId,
+      routeOrderId: widget.orderId,
+      routeReceiptToken: widget.receiptToken,
+    );
+    final savedPending = await StripePaymentService.getSavedPendingSessionPrefs();
+
+    final sessionId = (extracted.sessionId ?? savedPending.sessionId ?? '').trim();
+    final orderId = extracted.orderId ?? savedPending.orderId;
+    final receiptToken = extracted.receiptToken ?? savedPending.receiptToken;
 
     try {
       if (sessionId.isNotEmpty) {
@@ -66,7 +79,9 @@ class _CheckoutSuccessScreenState extends State<CheckoutSuccessScreen> {
 
         if (!mounted) return;
         if (paid) {
-          context.read<CartProvider>().clear();
+          await context.read<CartProvider>().clearLocalAndSync();
+          await StripePaymentService.clearPendingSessionPrefs();
+          if (!mounted) return;
           context
               .read<ProductProvider>()
               .ensureProductsLoaded(forceRefresh: true);
@@ -96,10 +111,12 @@ class _CheckoutSuccessScreenState extends State<CheckoutSuccessScreen> {
       if (orderId != null && orderId > 0) {
         final ord = await StripePaymentService.fetchOrderDetail(
           orderId,
-          receiptToken: widget.receiptToken,
+          receiptToken: receiptToken,
         );
         if (!mounted) return;
-        context.read<CartProvider>().clear();
+        await context.read<CartProvider>().clearLocalAndSync();
+        await StripePaymentService.clearPendingSessionPrefs();
+        if (!mounted) return;
         context
             .read<ProductProvider>()
             .ensureProductsLoaded(forceRefresh: true);
@@ -125,7 +142,8 @@ class _CheckoutSuccessScreenState extends State<CheckoutSuccessScreen> {
 
       // Fallback when navigated to /success directly
       if (!mounted) return;
-      context.read<CartProvider>().clear();
+      await context.read<CartProvider>().clearLocalAndSync();
+      if (!mounted) return;
       setState(() {
         _isVerifying = false;
       });
@@ -620,12 +638,22 @@ class CheckoutCancelScreen extends StatefulWidget {
 }
 
 class _CheckoutCancelScreenState extends State<CheckoutCancelScreen> {
-  bool _isRetrying = false;
+  final bool _isRetrying = false;
 
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      final extracted = StripePaymentService.extractRedirectParams(
+        routeOrderId: widget.orderId,
+      );
+      final saved = await StripePaymentService.getSavedPendingSessionPrefs();
+      final oid = extracted.orderId ?? saved.orderId;
+      if (oid != null && oid > 0) {
+        await StripePaymentService.cancelPendingOrder(oid);
+      } else {
+        await StripePaymentService.clearPendingSessionPrefs();
+      }
       if (!mounted) return;
       final voice = context.read<VoiceProvider>();
       if (voice.voiceEnabled && voice.autoSpeakOrderConfirmation) {
@@ -639,23 +667,7 @@ class _CheckoutCancelScreenState extends State<CheckoutCancelScreen> {
   }
 
   Future<void> _retryPayment() async {
-    final oid = widget.orderId;
-    if (oid == null || oid <= 0) {
-      context.go('/cart');
-      return;
-    }
-    setState(() => _isRetrying = true);
-    try {
-      await StripePaymentService.startCheckout(orderId: oid, currency: 'usd');
-    } catch (e) {
-      if (!mounted) return;
-      setState(() => _isRetrying = false);
-      CustomToast.show(
-        context,
-        e.toString().replaceFirst('Exception: ', ''),
-        isError: true,
-      );
-    }
+    context.go('/cart');
   }
 
   @override

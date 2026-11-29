@@ -965,3 +965,40 @@ WHERE review_count_at_generation = 0 OR total_reviews = 0;
 
 
 
+-- ============================================================================
+-- 21. Unbreakable Stripe & COD Order Fulfillment Lifecycle Columns & Indexes
+-- ============================================================================
+ALTER TABLE orders
+    ADD COLUMN IF NOT EXISTS user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    ADD COLUMN IF NOT EXISTS user_email VARCHAR(255),
+    ADD COLUMN IF NOT EXISTS order_number VARCHAR(64),
+    ADD COLUMN IF NOT EXISTS status VARCHAR(64) NOT NULL DEFAULT 'confirmed',
+    ADD COLUMN IF NOT EXISTS payment_method VARCHAR(32) NOT NULL DEFAULT 'COD',
+    ADD COLUMN IF NOT EXISTS payment_status VARCHAR(64) NOT NULL DEFAULT 'cod_confirmed',
+    ADD COLUMN IF NOT EXISTS subtotal_amount DOUBLE PRECISION,
+    ADD COLUMN IF NOT EXISTS discount_amount DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    ADD COLUMN IF NOT EXISTS tax_amount DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    ADD COLUMN IF NOT EXISTS promo_code VARCHAR(64),
+    ADD COLUMN IF NOT EXISTS currency_code VARCHAR(12) NOT NULL DEFAULT 'USD',
+    ADD COLUMN IF NOT EXISTS stripe_session_id VARCHAR(255),
+    ADD COLUMN IF NOT EXISTS stripe_payment_intent_id VARCHAR(255),
+    ADD COLUMN IF NOT EXISTS paid_at TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS fulfilled_at TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS email_sent BOOLEAN NOT NULL DEFAULT FALSE,
+    ADD COLUMN IF NOT EXISTS stock_deducted BOOLEAN NOT NULL DEFAULT FALSE,
+    ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+ALTER TABLE order_items
+    ADD COLUMN IF NOT EXISTS product_name VARCHAR(255),
+    ADD COLUMN IF NOT EXISTS image_url TEXT,
+    ADD COLUMN IF NOT EXISTS selected_variant VARCHAR(160),
+    ADD COLUMN IF NOT EXISTS selected_addons JSONB DEFAULT '[]'::jsonb,
+    ADD COLUMN IF NOT EXISTS pricing_mode VARCHAR(32) DEFAULT 'B2C';
+
+CREATE INDEX IF NOT EXISTS idx_orders_user_id_created
+    ON orders (user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_orders_stripe_session_id
+    ON orders (stripe_session_id)
+    WHERE stripe_session_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_orders_pending_reconcile
+    ON orders (payment_status, created_at DESC);

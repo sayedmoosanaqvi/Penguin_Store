@@ -18,6 +18,7 @@ from app.adapters.supplier_adapter import DummyJSONAdapter
 from app.core.concurrency import BoundedLRUDict, KeyedLockPool, SingleFlightAsyncCache
 from app.core.config import settings
 from app.core.supabase_rest import (
+    execute_supabase_with_retry,
     fetch_live_product_row_https,
     fetch_product_by_id_https,
     get_supabase_client,
@@ -377,69 +378,687 @@ class CheckoutRequest(BaseModel):
     items: List[CartItem]
 
 
+_UNPAID_DRAFT_STATUSES = {
+    "pending",
+    "pending_payment",
+    "Pending Payment",
+    "cancelled",
+    "canceled",
+    "Cancelled",
+    "failed",
+    "expired",
+}
+
+
+def resolve_user_id_by_email_sync(email: Optional[str]) -> Optional[int]:
+    clean = (email or "").strip().lower()
+    if not clean or "@" not in clean:
+        return None
+    try:
+        res = execute_supabase_with_retry(
+            lambda c: c.table("users").select("id").ilike("email", clean).limit(1).execute()
+        )
+        rows = res.data or []
+        if rows and rows[0].get("id") is not None:
+            return int(rows[0]["id"])
+    except Exception:
+        pass
+    return None
+
+
+def clear_user_cart_everywhere_sync(
+    user_id: Optional[int] = None,
+    user_email: Optional[str] = None,
+) -> int:
+    """Clear all rows from Supabase `cart_items` for the buyer (by user_id and/or email)."""
+    target_uids: set[int] = set()
+    if user_id is not None and int(user_id) > 0:
+        target_uids.add(int(user_id))
+    resolved_uid = resolve_user_id_by_email_sync(user_email)
+    if resolved_uid is not None and resolved_uid > 0:
+        target_uids.add(resolved_uid)
+
+    cleared = 0
+    for uid in target_uids:
+        try:
+            res = execute_supabase_with_retry(
+                lambda c, u=uid: c.table("cart_items").delete().eq("user_id", u).execute()
+            )
+            cleared += len(res.data or [])
+        except Exception as exc:
+            logger.warning("Failed to clear Supabase cart_items for user_id=%s: %s", uid, exc)
+    return cleared
+
+
+def _safe_update_order_row_sync(order_id: int, updates: dict[str, Any]) -> None:
+    """Update `orders` row in Supabase, gracefully stripping columns not yet migrated."""
+    oid = int(order_id)
+    candidate_sets = [
+        updates,
+        {
+            k: v
+            for k, v in updates.items()
+            if k
+            in {
+                "status",
+                "payment_status",
+                "payment_method",
+                "stripe_session_id",
+                "stripe_payment_intent_id",
+                "paid_at",
+                "fulfilled_at",
+                "email_sent",
+                "stock_deducted",
+            }
+        },
+        {
+            k: v
+            for k, v in updates.items()
+            if k in {"payment_status", "stripe_session_id", "email_sent", "fulfilled_at"}
+        },
+        {k: v for k, v in updates.items() if k in {"payment_status", "stripe_session_id"}},
+    ]
+    for payload in candidate_sets:
+        if not payload:
+            continue
+        try:
+            execute_supabase_with_retry(
+                lambda c, p=payload: c.table("orders").update(p).eq("id", oid).execute()
+            )
+            return
+        except Exception:
+            continue
+
+
+def _normalize_order_status_label(row: dict[str, Any]) -> str:
+    raw_status = str(row.get("status") or "").strip()
+    pay_status = str(row.get("payment_status") or "").strip()
+    pay_low = pay_status.lower()
+    st_low = raw_status.lower()
+
+    # Preserve fulfillment progression states set by Admin
+    for milestone in ("Delivered", "Shipped", "Packed", "Processing"):
+        if st_low == milestone.lower() or pay_low == milestone.lower():
+            return milestone
+
+    if st_low in ("cancelled", "canceled") or pay_low in ("cancelled", "canceled"):
+        return "Cancelled"
+    if st_low in ("pending_payment", "pending payment") or pay_low in ("pending", "pending_payment"):
+        return "Pending Payment"
+    if pay_low in ("paid", "cod_confirmed", "confirmed") or st_low.startswith("confirmed"):
+        return "Confirmed"
+    return raw_status or "Confirmed"
+
+
+def _normalize_payment_status_value(row: dict[str, Any]) -> str:
+    pay_st = str(row.get("payment_status") or "").strip().lower()
+    method = str(row.get("payment_method") or "COD").strip().upper()
+    if pay_st in ("paid", "pending", "pending_payment", "cancelled", "canceled", "cod_confirmed"):
+        return "cancelled" if pay_st == "canceled" else pay_st
+    # Handle legacy rows where admin overwrote payment_status with shipping milestone
+    if method == "STRIPE":
+        return "paid"
+    return "cod_confirmed"
+
+
+def _is_order_visible_in_customer_history(order_dict: dict[str, Any]) -> bool:
+    """Hide unpaid abandoned Stripe drafts & cancelled drafts from default Order Tracking."""
+    pay_st = str(order_dict.get("payment_status") or "").strip().lower()
+    st = str(order_dict.get("status") or "").strip().lower()
+    if pay_st in ("pending", "pending_payment", "cancelled", "canceled", "failed", "expired"):
+        return False
+    if st in ("pending_payment", "pending payment", "cancelled", "canceled"):
+        return False
+    return True
+
+
+def _serialize_db_order_with_items(
+    row: dict[str, Any],
+    raw_items: list[dict[str, Any]],
+    mem_match: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    mem = mem_match or {}
+    oid = int(row.get("id") or row.get("order_id") or mem.get("order_id") or 0)
+    serialized_items: list[dict[str, Any]] = []
+    for raw_item in raw_items:
+        pid = int(raw_item.get("product_id") or 0)
+        prod = fetch_product_by_id_https(pid)
+        raw_addons = raw_item.get("selected_addons")
+        if isinstance(raw_addons, str) and raw_addons.strip().startswith("["):
+            try:
+                parsed_addons = json.loads(raw_addons)
+            except Exception:
+                parsed_addons = []
+        elif isinstance(raw_addons, list):
+            parsed_addons = raw_addons
+        else:
+            parsed_addons = []
+
+        serialized_items.append(
+            {
+                "product_id": pid,
+                "product_name": (
+                    raw_item.get("product_name")
+                    or (prod.get("name") if prod else None)
+                    or f"Product #{pid}"
+                ),
+                "image_url": (
+                    raw_item.get("image_url")
+                    or (prod.get("image_url") if prod else "")
+                    or ""
+                ),
+                "quantity": int(raw_item.get("quantity") or 1),
+                "unit_price": float(raw_item.get("unit_price") or 0.0),
+                "selected_variant": raw_item.get("selected_variant"),
+                "selected_addons": parsed_addons,
+                "pricing_mode": raw_item.get("pricing_mode") or "B2C",
+                "fulfillment_type": raw_item.get("fulfillment_type") or "IN_HOUSE",
+                "dispatch_status": raw_item.get("dispatch_status") or "QUEUED_FOR_PACKING",
+                "tracking_number": raw_item.get("tracking_number") or f"LOCAL-PK-{pid}-001",
+            }
+        )
+
+    final_items = serialized_items if serialized_items else list(mem.get("items") or [])
+    merged_source = {**mem, **row}
+    if mem.get("status") and not row.get("status"):
+        merged_source["status"] = mem["status"]
+    if mem.get("payment_method") and not row.get("payment_method"):
+        merged_source["payment_method"] = mem["payment_method"]
+    if mem.get("payment_status") and not row.get("payment_status"):
+        merged_source["payment_status"] = mem["payment_status"]
+
+    raw_pay_st = str(row.get("payment_status") or mem.get("payment_status") or "").strip().lower()
+    raw_method = str(row.get("payment_method") or "").strip().upper()
+    mem_method = str(mem.get("payment_method") or "").strip().upper()
+    has_stripe_clues = bool(
+        row.get("stripe_session_id")
+        or mem.get("stripe_session_id")
+        or raw_pay_st in ("paid", "pending", "pending_payment")
+        or raw_method == "STRIPE"
+        or mem_method == "STRIPE"
+    )
+    pay_method = "STRIPE" if has_stripe_clues else (raw_method or mem_method or "COD")
+    merged_source["payment_method"] = pay_method
+
+    return {
+        "id": oid,
+        "order_id": oid,
+        "order_number": row.get("order_number") or mem.get("order_number") or f"ORD-{oid}",
+        "user_id": row.get("user_id") or mem.get("user_id"),
+        "customer_name": row.get("customer_name") or mem.get("customer_name") or "Customer",
+        "customer_email": str(row.get("customer_email") or mem.get("customer_email") or "").strip().lower(),
+        "shipping_address": row.get("shipping_address") or mem.get("shipping_address") or "",
+        "city": row.get("city") or mem.get("city") or "",
+        "state_province": row.get("state_province") or mem.get("state_province") or "Punjab",
+        "country": row.get("country") or mem.get("country") or "Pakistan",
+        "postal_code": row.get("postal_code") or mem.get("postal_code") or "",
+        "subtotal_amount": float(
+            row.get("subtotal_amount")
+            or mem.get("subtotal_amount")
+            or row.get("total_amount")
+            or 0.0
+        ),
+        "discount_amount": float(
+            row.get("discount_amount") or mem.get("discount_amount") or 0.0
+        ),
+        "tax_amount": float(row.get("tax_amount") or mem.get("tax_amount") or 0.0),
+        "promo_code": row.get("promo_code") or mem.get("promo_code"),
+        "currency_code": row.get("currency_code") or mem.get("currency_code") or "USD",
+        "total_amount": float(row.get("total_amount") or mem.get("total_amount") or 0.0),
+        "payment_method": pay_method,
+        "payment_status": _normalize_payment_status_value(merged_source),
+        "status": _normalize_order_status_label(merged_source),
+        "stripe_session_id": row.get("stripe_session_id") or mem.get("stripe_session_id"),
+        "stripe_payment_intent_id": row.get("stripe_payment_intent_id") or mem.get("stripe_payment_intent_id"),
+        "stock_deducted": bool(
+            row.get("stock_deducted")
+            if row.get("stock_deducted") is not None
+            else mem.get("stock_deducted", pay_method == "COD")
+        ),
+        "email_sent": bool(row.get("email_sent") or mem.get("email_sent", False)),
+        "paid_at": row.get("paid_at") or mem.get("paid_at"),
+        "fulfilled_at": row.get("fulfilled_at") or mem.get("fulfilled_at"),
+        "created_at": str(
+            row.get("created_at") or mem.get("created_at") or datetime.now(timezone.utc).isoformat()
+        ),
+        "items": final_items,
+    }
+
+
 def get_order_record(order_id: int) -> Optional[dict[str, Any]]:
-    """Retrieve an order record from in-memory cache or Supabase HTTPS REST."""
+    """Retrieve an order record from Supabase HTTPS REST merged with in-memory state."""
+    mem_copy: Optional[dict[str, Any]] = None
     with _MEM_ORDERS_LOCK:
         for o in _MEM_ORDERS:
             if int(o.get("order_id") or o.get("id") or 0) == int(order_id):
-                return dict(o)
+                mem_copy = dict(o)
+                break
 
     try:
-        client = get_supabase_client()
-        res = client.table("orders").select("*").eq("id", int(order_id)).limit(1).execute()
+        res = execute_supabase_with_retry(
+            lambda c: c.table("orders").select("*").eq("id", int(order_id)).limit(1).execute()
+        )
         rows = res.data or []
-        if not rows:
-            return None
-        row = rows[0]
-        items_res = (
-            client.table("order_items")
-            .select("*")
-            .eq("order_id", int(order_id))
+        if rows:
+            row = rows[0]
+            items_res = execute_supabase_with_retry(
+                lambda c: c.table("order_items").select("*").eq("order_id", int(order_id)).execute()
+            )
+            raw_items = [r for r in (items_res.data or []) if isinstance(r, dict)]
+            return _serialize_db_order_with_items(row, raw_items, mem_copy)
+    except Exception:
+        pass
+
+    return mem_copy
+
+
+def find_order_id_by_stripe_session_sync(session_id: str) -> Optional[int]:
+    clean_sid = (session_id or "").strip()
+    if not clean_sid:
+        return None
+    with _MEM_ORDERS_LOCK:
+        for o in _MEM_ORDERS:
+            if str(o.get("stripe_session_id") or "").strip() == clean_sid:
+                return int(o.get("order_id") or o.get("id") or 0)
+    try:
+        res = execute_supabase_with_retry(
+            lambda c: c.table("orders")
+            .select("id")
+            .eq("stripe_session_id", clean_sid)
+            .order("id", desc=True)
+            .limit(1)
             .execute()
         )
-        items = []
-        for raw_item in items_res.data or []:
-            pid = int(raw_item.get("product_id") or 0)
-            prod = fetch_product_by_id_https(pid)
-            items.append(
-                {
-                    "product_id": pid,
-                    "product_name": (prod.get("name") if prod else f"Product #{pid}"),
-                    "quantity": int(raw_item.get("quantity") or 1),
-                    "unit_price": float(raw_item.get("unit_price") or 0.0),
-                    "selected_variant": raw_item.get("selected_variant"),
-                    "selected_addons": raw_item.get("selected_addons") or [],
-                    "pricing_mode": raw_item.get("pricing_mode") or "B2C",
-                    "fulfillment_type": raw_item.get("fulfillment_type") or "IN_HOUSE",
-                    "dispatch_status": raw_item.get("dispatch_status") or "QUEUED_FOR_PACKING",
-                    "tracking_number": raw_item.get("tracking_number") or f"LOCAL-PK-{pid}-001",
-                }
-            )
-        return {
-            "id": int(row["id"]),
-            "order_id": int(row["id"]),
-            "customer_name": row.get("customer_name") or "Customer",
-            "customer_email": row.get("customer_email") or "",
-            "shipping_address": row.get("shipping_address") or "",
-            "city": row.get("city") or "",
-            "state_province": row.get("state_province") or "Punjab",
-            "country": row.get("country") or "Pakistan",
-            "postal_code": row.get("postal_code") or "",
-            "subtotal_amount": float(row.get("subtotal_amount") or row.get("total_amount") or 0.0),
-            "discount_amount": float(row.get("discount_amount") or 0.0),
-            "tax_amount": float(row.get("tax_amount") or 0.0),
-            "promo_code": row.get("promo_code"),
-            "currency_code": row.get("currency_code") or "USD",
-            "total_amount": float(row.get("total_amount") or 0.0),
-            "payment_method": row.get("payment_method") or "COD",
-            "payment_status": row.get("payment_status") or "Confirmed",
-            "status": row.get("payment_status") or "Confirmed",
-            "email_sent": bool(row.get("email_sent", False)),
-            "created_at": str(row.get("created_at") or datetime.now(timezone.utc).isoformat()),
-            "items": items,
-        }
+        rows = res.data or []
+        if rows and rows[0].get("id"):
+            return int(rows[0]["id"])
     except Exception:
+        pass
+    return None
+
+
+def attach_stripe_session_to_order_sync(
+    order_id: int,
+    session_id: str,
+    payment_intent_id: Optional[str] = None,
+) -> None:
+    """Persist `stripe_session_id` onto the `pending_payment` order before redirect."""
+    clean_sid = (session_id or "").strip()
+    if not clean_sid:
+        return
+    with _MEM_ORDERS_LOCK:
+        for o in _MEM_ORDERS:
+            if int(o.get("order_id") or o.get("id") or 0) == int(order_id):
+                o["stripe_session_id"] = clean_sid
+                if payment_intent_id:
+                    o["stripe_payment_intent_id"] = payment_intent_id
+                break
+    updates: dict[str, Any] = {
+        "stripe_session_id": clean_sid,
+        "payment_method": "STRIPE",
+    }
+    if payment_intent_id:
+        updates["stripe_payment_intent_id"] = payment_intent_id
+    _safe_update_order_row_sync(int(order_id), updates)
+
+
+def cancel_pending_stripe_order_sync(order_id: int) -> Optional[dict[str, Any]]:
+    """Mark an unpaid `pending_payment` Stripe draft as `cancelled` WITHOUT clearing the cart."""
+    rec = get_order_record(int(order_id))
+    if rec is None:
         return None
+    pay_st = str(rec.get("payment_status") or "").strip().lower()
+    if pay_st in ("paid", "cod_confirmed"):
+        # Never cancel an already paid/confirmed order!
+        return rec
+
+    with _MEM_ORDERS_LOCK:
+        for o in _MEM_ORDERS:
+            if int(o.get("order_id") or o.get("id") or 0) == int(order_id):
+                o["payment_status"] = "cancelled"
+                o["status"] = "Cancelled"
+                break
+
+    _safe_update_order_row_sync(
+        int(order_id),
+        {
+            "status": "cancelled",
+            "payment_status": "cancelled",
+        },
+    )
+    return get_order_record(int(order_id))
+
+
+def _fulfill_paid_order_core_sync(
+    *,
+    order_id: int,
+    session_id: str,
+    payment_intent_id: Optional[str] = None,
+) -> tuple[Optional[dict[str, Any]], bool, bool]:
+    """Thread-safe atomic core of `fulfill_stripe_session`.
+
+    Returns `(order_record, was_already_fulfilled, skip_email)`.
+    """
+    clean_sid = str(session_id or "").strip()
+    oid = int(order_id)
+
+    with _FULFILLMENT_LOCK:
+        rec = get_order_record(oid)
+        if rec is None:
+            return None, False, True
+
+        already_in_lru = _FULFILLED_ORDER_IDS.contains(oid) or (
+            bool(clean_sid) and _FULFILLED_SESSION_IDS.contains(clean_sid)
+        )
+        already_paid_db = (
+            str(rec.get("payment_status") or "").strip().lower() == "paid"
+            and bool(rec.get("stock_deducted", True))
+        )
+        already_emailed = bool(rec.get("email_sent"))
+
+        if already_in_lru or (already_paid_db and already_emailed) or bool(rec.get("fulfilled_at")):
+            _FULFILLED_ORDER_IDS.set(oid, True)
+            if clean_sid:
+                _FULFILLED_SESSION_IDS.set(clean_sid, True)
+            # Idempotent guarantee: ensure Supabase cart_items is empty even on replay!
+            clear_user_cart_everywhere_sync(
+                user_id=rec.get("user_id"),
+                user_email=rec.get("customer_email"),
+            )
+            return rec, True, True
+
+        _FULFILLED_ORDER_IDS.set(oid, True)
+        if clean_sid:
+            _FULFILLED_SESSION_IDS.set(clean_sid, True)
+
+    client = get_supabase_client()
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    # 1. Atomically decrement stock ONCE
+    if not rec.get("stock_deducted"):
+        for item in rec.get("items") or []:
+            pid = int(item.get("product_id") or 0)
+            qty = int(item.get("quantity") or 1)
+            if pid > 0 and qty > 0:
+                decrement_stock_atomic(client, pid, qty)
+        invalidate_supabase_rest_cache()
+
+    # 2. Clear buyer's server-synced Supabase `cart_items`!
+    clear_user_cart_everywhere_sync(
+        user_id=rec.get("user_id"),
+        user_email=rec.get("customer_email"),
+    )
+
+    # 3. Mark order `Confirmed` + `paid` in memory and Supabase
+    with _MEM_ORDERS_LOCK:
+        for o in _MEM_ORDERS:
+            if int(o.get("order_id") or o.get("id") or 0) == oid:
+                o["payment_method"] = "STRIPE"
+                o["payment_status"] = "paid"
+                o["status"] = "Confirmed"
+                o["stripe_session_id"] = clean_sid or o.get("stripe_session_id")
+                if payment_intent_id:
+                    o["stripe_payment_intent_id"] = payment_intent_id
+                o["stock_deducted"] = True
+                o["email_sent"] = True
+                o["paid_at"] = now_iso
+                o["fulfilled_at"] = now_iso
+                for it in o.get("items") or []:
+                    if it.get("dispatch_status") in (None, "", "PENDING_PAYMENT"):
+                        it["dispatch_status"] = "QUEUED_FOR_PACKING"
+                break
+
+    _safe_update_order_row_sync(
+        oid,
+        {
+            "status": "Confirmed",
+            "payment_method": "STRIPE",
+            "payment_status": "paid",
+            "stripe_session_id": clean_sid or rec.get("stripe_session_id"),
+            "stripe_payment_intent_id": payment_intent_id,
+            "stock_deducted": True,
+            "email_sent": True,
+            "paid_at": now_iso,
+            "fulfilled_at": now_iso,
+        },
+    )
+
+    updated = get_order_record(oid) or {
+        **rec,
+        "status": "Confirmed",
+        "payment_method": "STRIPE",
+        "payment_status": "paid",
+        "stripe_session_id": clean_sid,
+        "stock_deducted": True,
+        "email_sent": True,
+        "paid_at": now_iso,
+        "fulfilled_at": now_iso,
+    }
+    return updated, False, already_emailed
+
+
+async def fulfill_stripe_session(
+    session_id: str,
+    order_id: Optional[int] = None,
+    session_obj: Any = None,
+    background_tasks: Optional[BackgroundTasks] = None,
+) -> dict[str, Any]:
+    """Single Authoritative Idempotent Stripe Fulfillment Engine.
+
+    Invoked by ALL THREE trigger paths:
+      1) `POST /api/v1/stripe/webhook` (`checkout.session.completed`)
+      2) `GET`/`POST /api/v1/stripe/verify-session` (frontend success redirect)
+      3) `reconcile_recent_pending_stripe_orders_sync` (self-healing on `/orders/my` & `/cart`)
+    """
+    import stripe
+
+    clean_sid = str(session_id or "").strip()
+    if session_obj is None:
+        if not clean_sid:
+            raise HTTPException(status_code=400, detail="Missing Stripe session_id.")
+        session_obj = await run_in_threadpool(stripe.checkout.Session.retrieve, clean_sid)
+
+    def _field(obj: Any, key: str, default: Any = None) -> Any:
+        if isinstance(obj, dict):
+            return obj.get(key, default)
+        return getattr(obj, key, None) if hasattr(obj, key) else default
+
+    mode = _field(session_obj, "mode", "payment")
+    if mode and mode != "payment":
+        raise HTTPException(status_code=400, detail="Not a product payment session.")
+
+    pay_status = str(_field(session_obj, "payment_status", "") or "").strip().lower()
+    checkout_status = str(_field(session_obj, "status", "") or "").strip().lower()
+    is_paid = pay_status in ("paid", "no_payment_required")
+
+    raw_pi = _field(session_obj, "payment_intent")
+    payment_intent_id = (
+        raw_pi.get("id")
+        if isinstance(raw_pi, dict)
+        else (str(raw_pi) if raw_pi else None)
+    )
+
+    metadata = _field(session_obj, "metadata") or {}
+    if not isinstance(metadata, dict):
+        try:
+            metadata = dict(metadata)
+        except Exception:
+            metadata = {}
+
+    resolved_oid = order_id
+    if resolved_oid is None:
+        for meta_key in ("order_id", "internal_order_id"):
+            if metadata.get(meta_key):
+                try:
+                    resolved_oid = int(metadata[meta_key])
+                    break
+                except (TypeError, ValueError):
+                    pass
+    if resolved_oid is None:
+        client_ref = _field(session_obj, "client_reference_id")
+        if client_ref and str(client_ref).isdigit():
+            resolved_oid = int(client_ref)
+    if resolved_oid is None and clean_sid:
+        resolved_oid = await run_in_threadpool(find_order_id_by_stripe_session_sync, clean_sid)
+
+    if not is_paid:
+        existing_rec = (
+            await run_in_threadpool(get_order_record, resolved_oid)
+            if resolved_oid is not None
+            else None
+        )
+        receipt_tok = (
+            generate_order_receipt_token(resolved_oid, str(existing_rec.get("customer_email") or ""))
+            if (existing_rec and resolved_oid is not None and existing_rec.get("customer_email"))
+            else ""
+        )
+        return {
+            "session_id": clean_sid,
+            "order_id": resolved_oid,
+            "receipt_token": receipt_tok,
+            "payment_status": pay_status or "unpaid",
+            "checkout_status": checkout_status or "open",
+            "paid": False,
+            "already_fulfilled": False,
+            "cart_cleared": False,
+            "order": existing_rec,
+        }
+
+    if resolved_oid is None:
+        logger.error("Paid Stripe session %s could not be matched to any order_id.", clean_sid)
+        return {
+            "session_id": clean_sid,
+            "order_id": None,
+            "receipt_token": "",
+            "payment_status": pay_status,
+            "checkout_status": checkout_status or "complete",
+            "paid": True,
+            "already_fulfilled": False,
+            "cart_cleared": False,
+            "order": None,
+        }
+
+    record, already_fulfilled, skip_email = await asyncio.to_thread(
+        _fulfill_paid_order_core_sync,
+        order_id=resolved_oid,
+        session_id=clean_sid,
+        payment_intent_id=payment_intent_id,
+    )
+
+    if record is not None:
+        clean_email = str(record.get("customer_email") or "").strip().lower()
+        if clean_email and not skip_email:
+            if background_tasks is not None:
+                background_tasks.add_task(send_order_confirmation, clean_email, str(resolved_oid))
+                background_tasks.add_task(
+                    send_push_notification,
+                    clean_email,
+                    "Payment Verified & Order Confirmed!",
+                    f"Stripe payment received for Order #{resolved_oid}. Your items are queued for dispatch.",
+                )
+            else:
+                try:
+                    await send_order_confirmation(clean_email, str(resolved_oid))
+                except Exception:
+                    pass
+                try:
+                    await send_push_notification(
+                        clean_email,
+                        "Payment Verified & Order Confirmed!",
+                        f"Stripe payment received for Order #{resolved_oid}. Your items are queued for dispatch.",
+                    )
+                except Exception:
+                    pass
+
+    receipt_token = (
+        generate_order_receipt_token(resolved_oid, str(record.get("customer_email") or ""))
+        if (record and record.get("customer_email"))
+        else ""
+    )
+    return {
+        "session_id": clean_sid,
+        "order_id": resolved_oid,
+        "receipt_token": receipt_token,
+        "payment_status": "paid",
+        "checkout_status": checkout_status or "complete",
+        "paid": True,
+        "already_fulfilled": already_fulfilled,
+        "cart_cleared": record is not None,
+        "order": record,
+    }
+
+
+def reconcile_recent_pending_stripe_orders_sync(
+    user_id: Optional[int] = None,
+    user_email: Optional[str] = None,
+) -> int:
+    """Self-Healing Trigger Path #3:
+
+    Automatically checks recent `pending_payment` Stripe orders for this customer;
+    if Stripe reports `paid`, fulfills the order and clears `cart_items` on the spot!
+    """
+    import stripe
+
+    if not getattr(stripe, "api_key", None):
+        return 0
+
+    clean_email = (user_email or "").strip().lower()
+    candidates: dict[int, str] = {}
+
+    with _MEM_ORDERS_LOCK:
+        for o in _MEM_ORDERS:
+            oid = int(o.get("order_id") or o.get("id") or 0)
+            sid = str(o.get("stripe_session_id") or "").strip()
+            pay_st = str(o.get("payment_status") or "").strip().lower()
+            if not oid or not sid or pay_st not in ("pending", "pending_payment", "unpaid"):
+                continue
+            matches_user = (
+                user_id is not None and o.get("user_id") is not None and int(o["user_id"]) == int(user_id)
+            ) or (clean_email and str(o.get("customer_email") or "").strip().lower() == clean_email)
+            if matches_user:
+                candidates[oid] = sid
+
+    if clean_email:
+        try:
+            res = execute_supabase_with_retry(
+                lambda c: c.table("orders")
+                .select("id,payment_status,stripe_session_id")
+                .ilike("customer_email", clean_email)
+                .order("id", desc=True)
+                .limit(10)
+                .execute()
+            )
+            for row in res.data or []:
+                oid = int(row.get("id") or 0)
+                sid = str(row.get("stripe_session_id") or "").strip()
+                pay_st = str(row.get("payment_status") or "").strip().lower()
+                if oid and sid and pay_st in ("pending", "pending_payment", "unpaid"):
+                    candidates.setdefault(oid, sid)
+        except Exception:
+            pass
+
+    reconciled_count = 0
+    for oid, sid in list(candidates.items())[:5]:
+        try:
+            sess = stripe.checkout.Session.retrieve(sid)
+            p_status = getattr(sess, "payment_status", None) or (
+                sess.get("payment_status") if isinstance(sess, dict) else ""
+            )
+            if str(p_status or "").lower() in ("paid", "no_payment_required"):
+                raw_pi = getattr(sess, "payment_intent", None) or (
+                    sess.get("payment_intent") if isinstance(sess, dict) else None
+                )
+                pi_id = raw_pi.get("id") if isinstance(raw_pi, dict) else (str(raw_pi) if raw_pi else None)
+                rec, _, _ = _fulfill_paid_order_core_sync(
+                    order_id=oid,
+                    session_id=sid,
+                    payment_intent_id=pi_id,
+                )
+                if rec is not None:
+                    reconciled_count += 1
+        except Exception as exc:
+            logger.debug("Pending Stripe order #%s reconcile skipped: %s", oid, exc)
+    return reconciled_count
 
 
 async def finalize_paid_stripe_order(
@@ -447,119 +1066,27 @@ async def finalize_paid_stripe_order(
     session_id: str,
     background_tasks: Optional[BackgroundTasks] = None,
 ) -> Optional[dict[str, Any]]:
-    """
-    Idempotently finalize an order after Stripe confirms payment_status == 'paid':
-    1. Mark order payment_status = 'paid' & fulfilled_at = NOW()
-    2. Atomically deduct product stock in Supabase (at most once!)
-    3. Trigger order confirmation email & push notification (at most once!)
-    """
-    clean_sid = str(session_id or "").strip()
-
-    def _finalize_sync() -> tuple[Optional[dict[str, Any]], bool]:
-        with _FULFILLMENT_LOCK:
-            if _FULFILLED_ORDER_IDS.contains(int(order_id)) or (
-                clean_sid and _FULFILLED_SESSION_IDS.contains(clean_sid)
-            ):
-                return get_order_record(order_id), True
-
-            rec = get_order_record(order_id)
-            if rec is None:
-                return None, True
-
-            already_paid = str(rec.get("payment_status") or "").lower() == "paid"
-            already_emailed = bool(rec.get("email_sent"))
-            already_fulfilled = bool(rec.get("fulfilled_at"))
-
-            if (already_paid and already_emailed) or already_fulfilled:
-                _FULFILLED_ORDER_IDS.set(int(order_id), True)
-                if clean_sid:
-                    _FULFILLED_SESSION_IDS.set(clean_sid, True)
-                return rec, True
-
-            _FULFILLED_ORDER_IDS.set(int(order_id), True)
-            if clean_sid:
-                _FULFILLED_SESSION_IDS.set(clean_sid, True)
-
-        client = get_supabase_client()
-        now_iso = datetime.now(timezone.utc).isoformat()
-
-        if not rec.get("stock_deducted"):
-            for item in rec.get("items") or []:
-                pid = int(item.get("product_id") or 0)
-                qty = int(item.get("quantity") or 1)
-                decrement_stock_atomic(client, pid, qty)
-            invalidate_supabase_rest_cache()
-
-        with _MEM_ORDERS_LOCK:
-            for o in _MEM_ORDERS:
-                if int(o.get("order_id") or o.get("id") or 0) == int(order_id):
-                    o["payment_status"] = "paid"
-                    o["status"] = "Confirmed (Paid via Stripe)"
-                    o["stripe_session_id"] = clean_sid
-                    o["stock_deducted"] = True
-                    o["email_sent"] = True
-                    o["fulfilled_at"] = now_iso
-                    rec = dict(o)
-                    break
-
-        try:
-            client.table("orders").update(
-                {
-                    "payment_status": "paid",
-                    "stripe_session_id": clean_sid,
-                    "email_sent": True,
-                    "fulfilled_at": now_iso,
-                }
-            ).eq("id", int(order_id)).execute()
-        except Exception:
-            try:
-                client.table("orders").update(
-                    {
-                        "payment_status": "paid",
-                        "stripe_session_id": clean_sid,
-                        "email_sent": True,
-                    }
-                ).eq("id", int(order_id)).execute()
-            except Exception:
-                pass
-
-        return rec, already_emailed
-
-    record, skip_email = await asyncio.to_thread(_finalize_sync)
-    if record is None:
-        return None
-
-    clean_email = str(record.get("customer_email") or "").strip().lower()
-    if clean_email and not skip_email:
-        if background_tasks is not None:
-            background_tasks.add_task(send_order_confirmation, clean_email, str(order_id))
-            background_tasks.add_task(
-                send_push_notification,
-                clean_email,
-                "Payment Verified & Order Confirmed!",
-                f"Stripe payment received for Order #{order_id}. Your items are queued for dispatch.",
-            )
-        else:
-            try:
-                await send_order_confirmation(clean_email, str(order_id))
-            except Exception:
-                pass
-            try:
-                await send_push_notification(
-                    clean_email,
-                    "Payment Verified & Order Confirmed!",
-                    f"Stripe payment received for Order #{order_id}. Your items are queued for dispatch.",
-                )
-            except Exception:
-                pass
-
-    return record
+    """Backward-compatible wrapper delegating directly to the idempotent fulfillment core."""
+    result = await fulfill_stripe_session(
+        session_id=session_id,
+        order_id=order_id,
+        session_obj={
+            "id": session_id,
+            "mode": "payment",
+            "payment_status": "paid",
+            "status": "complete",
+            "metadata": {"order_id": str(order_id), "internal_order_id": str(order_id)},
+        },
+        background_tasks=background_tasks,
+    )
+    return result.get("order")
 
 
 def _execute_checkout_sync(
     payload: CheckoutRequest,
     clean_email: str,
     idempotency_key: Optional[str] = None,
+    user_id: Optional[int] = None,
 ) -> tuple[dict[str, Any], bool, int]:
     """Threadpool worker performing authoritative pricing, atomic stock deduction & DB insert."""
     global _MEM_ORDER_SEQ
@@ -569,6 +1096,12 @@ def _execute_checkout_sync(
         cached = _ORDER_IDEMPOTENCY_CACHE.get(clean_idem)
         if cached is not None:
             return dict(cached), True, int(cached["order_id"])
+
+    resolved_user_id = (
+        int(user_id)
+        if (user_id is not None and int(user_id) > 0)
+        else resolve_user_id_by_email_sync(clean_email)
+    )
 
     pricing = calculate_server_order_pricing(
         payload.items,
@@ -604,7 +1137,6 @@ def _execute_checkout_sync(
                 known_available=avail_stock,
             )
             if not ok:
-                # Roll back any earlier line items already deducted in this multi-item order
                 for prev_pid, prev_qty in deducted_lines:
                     increment_stock_atomic(client, prev_pid, prev_qty)
                 invalidate_supabase_rest_cache()
@@ -616,9 +1148,11 @@ def _execute_checkout_sync(
 
         f_type = str(prod_dict.get("fulfillment_type") or "IN_HOUSE")
         tracking = f"LOCAL-PK-{cart_item.product_id}-001"
-        dispatch_status = "QUEUED_FOR_PACKING"
+        dispatch_status = (
+            "PENDING_PAYMENT" if is_stripe_pending else "QUEUED_FOR_PACKING"
+        )
 
-        if f_type == "DROPSHIP":
+        if f_type == "DROPSHIP" and not is_stripe_pending:
             tracking = f"DS-{cart_item.product_id}-902"
             dispatch_status = "DISPATCHED"
             fulfillment_summary["dropship_dispatched"].append(
@@ -631,6 +1165,7 @@ def _execute_checkout_sync(
             {
                 "product_id": cart_item.product_id,
                 "product_name": prod_dict.get("name") or f"Product #{cart_item.product_id}",
+                "image_url": prod_dict.get("image_url") or "",
                 "quantity": cart_item.quantity,
                 "unit_price": round(effective_unit_price, 2),
                 "selected_variant": (cart_item.selected_variant or "").strip() or None,
@@ -648,89 +1183,163 @@ def _execute_checkout_sync(
 
     invalidate_supabase_rest_cache()
     now_iso = datetime.now(timezone.utc).isoformat()
+    initial_status = "Pending Payment" if is_stripe_pending else "Confirmed"
+    initial_pay_status = "pending" if is_stripe_pending else "cod_confirmed"
+
+    base_order_payload: dict[str, Any] = {
+        "customer_name": payload.customer_name.strip(),
+        "customer_email": clean_email,
+        "shipping_address": payload.shipping_address.strip(),
+        "city": payload.city.strip(),
+        "state_province": (payload.state_province or "Punjab").strip(),
+        "country": (payload.country or "Pakistan").strip(),
+        "postal_code": payload.postal_code.strip(),
+        "total_amount": final_total,
+    }
+    extended_order_payload: dict[str, Any] = {
+        **base_order_payload,
+        "user_id": resolved_user_id,
+        "user_email": clean_email,
+        "status": initial_status,
+        "payment_method": "STRIPE" if is_stripe_pending else "COD",
+        "payment_status": initial_pay_status,
+        "subtotal_amount": round(subtotal_amount, 2),
+        "discount_amount": discount,
+        "tax_amount": tax,
+        "promo_code": applied_promo_code,
+        "currency_code": (payload.currency_code or "USD").strip().upper(),
+        "stock_deducted": not is_stripe_pending,
+        "email_sent": not is_stripe_pending,
+        "fulfilled_at": None if is_stripe_pending else now_iso,
+        "idempotency_key": clean_idem,
+    }
+    extended_order_payload = {k: v for k, v in extended_order_payload.items() if v is not None}
 
     created_order_id: int | None = None
-    try:
-        order_insert_payload: dict[str, Any] = {
-            "customer_name": payload.customer_name.strip(),
-            "customer_email": clean_email,
-            "shipping_address": payload.shipping_address.strip(),
-            "city": payload.city.strip(),
-            "state_province": (payload.state_province or "Punjab").strip(),
-            "country": (payload.country or "Pakistan").strip(),
-            "postal_code": payload.postal_code.strip(),
-            "total_amount": final_total,
-        }
-        order_res = client.table("orders").insert(order_insert_payload).execute()
-        rows = order_res.data or []
-        if rows:
-            created_order_id = int(rows[0]["id"])
-            if prepared_items:
-                try:
-                    client.table("order_items").insert(
-                        [
-                            {
-                                "order_id": created_order_id,
-                                "product_id": p_item["product_id"],
-                                "quantity": p_item["quantity"],
-                                "unit_price": p_item["unit_price"],
-                                "fulfillment_type": p_item["fulfillment_type"],
-                                "dispatch_status": p_item["dispatch_status"],
-                                "tracking_number": p_item["tracking_number"],
-                            }
-                            for p_item in prepared_items
-                        ]
-                    ).execute()
-                except Exception:
-                    pass
-    except Exception as exc:
-        logger.warning("Order Supabase insert fallback to memory cache: %s", exc)
+    for candidate_order_payload in (
+        extended_order_payload,
+        {
+            **base_order_payload,
+            "payment_status": initial_pay_status,
+            "subtotal_amount": round(subtotal_amount, 2),
+            "discount_amount": discount,
+            "tax_amount": tax,
+            "promo_code": applied_promo_code,
+            "email_sent": not is_stripe_pending,
+        },
+        base_order_payload,
+    ):
+        try:
+            order_res = execute_supabase_with_retry(
+                lambda c, p=candidate_order_payload: c.table("orders").insert(p).execute()
+            )
+            rows = order_res.data or []
+            if rows:
+                created_order_id = int(rows[0]["id"])
+                break
+        except Exception as exc:
+            logger.debug("Order insert schema fallback attempt: %s", exc)
+            continue
+
+    if created_order_id is not None and prepared_items:
+        rich_items = [
+            {
+                "order_id": created_order_id,
+                "product_id": p_item["product_id"],
+                "product_name": p_item["product_name"],
+                "image_url": p_item["image_url"],
+                "quantity": p_item["quantity"],
+                "unit_price": p_item["unit_price"],
+                "selected_variant": p_item["selected_variant"],
+                "selected_addons": p_item["selected_addons"],
+                "pricing_mode": p_item["pricing_mode"],
+                "fulfillment_type": p_item["fulfillment_type"],
+                "dispatch_status": p_item["dispatch_status"],
+                "tracking_number": p_item["tracking_number"],
+            }
+            for p_item in prepared_items
+        ]
+        minimal_items = [
+            {
+                "order_id": created_order_id,
+                "product_id": p_item["product_id"],
+                "quantity": p_item["quantity"],
+                "unit_price": p_item["unit_price"],
+                "fulfillment_type": p_item["fulfillment_type"],
+                "dispatch_status": p_item["dispatch_status"],
+                "tracking_number": p_item["tracking_number"],
+            }
+            for p_item in prepared_items
+        ]
+        for candidate_items in (rich_items, minimal_items):
+            try:
+                execute_supabase_with_retry(
+                    lambda c, b=candidate_items: c.table("order_items").insert(b).execute()
+                )
+                break
+            except Exception:
+                continue
+
+    order_mem_record = {
+        "id": created_order_id or 0,
+        "order_id": created_order_id or 0,
+        "order_number": f"ORD-{created_order_id or 0}",
+        "user_id": resolved_user_id,
+        "customer_name": payload.customer_name.strip(),
+        "customer_email": clean_email,
+        "shipping_address": payload.shipping_address.strip(),
+        "city": payload.city.strip(),
+        "state_province": (payload.state_province or "Punjab").strip(),
+        "country": (payload.country or "Pakistan").strip(),
+        "postal_code": payload.postal_code.strip(),
+        "subtotal_amount": round(subtotal_amount, 2),
+        "discount_amount": discount,
+        "tax_amount": tax,
+        "promo_code": applied_promo_code,
+        "currency_code": (payload.currency_code or "USD").strip().upper(),
+        "total_amount": final_total,
+        "payment_method": "STRIPE" if is_stripe_pending else "COD",
+        "payment_status": initial_pay_status,
+        "status": initial_status,
+        "stock_deducted": not is_stripe_pending,
+        "email_sent": not is_stripe_pending,
+        "fulfilled_at": None if is_stripe_pending else now_iso,
+        "created_at": now_iso,
+        "items": prepared_items,
+    }
 
     with _MEM_ORDERS_LOCK:
         if created_order_id is None:
             _MEM_ORDER_SEQ += 1
             created_order_id = _MEM_ORDER_SEQ
-        _MEM_ORDERS.appendleft(
-            {
-                "id": created_order_id,
-                "order_id": created_order_id,
-                "customer_name": payload.customer_name.strip(),
-                "customer_email": clean_email,
-                "shipping_address": payload.shipping_address.strip(),
-                "city": payload.city.strip(),
-                "state_province": (payload.state_province or "Punjab").strip(),
-                "country": (payload.country or "Pakistan").strip(),
-                "postal_code": payload.postal_code.strip(),
-                "subtotal_amount": round(subtotal_amount, 2),
-                "discount_amount": discount,
-                "tax_amount": tax,
-                "promo_code": applied_promo_code,
-                "currency_code": (payload.currency_code or "USD").strip().upper(),
-                "total_amount": final_total,
-                "payment_method": "STRIPE" if is_stripe_pending else "COD",
-                "payment_status": "pending" if is_stripe_pending else "cod_confirmed",
-                "status": "Pending Payment" if is_stripe_pending else "Confirmed (COD)",
-                "stock_deducted": not is_stripe_pending,
-                "email_sent": not is_stripe_pending,
-                "fulfilled_at": None if is_stripe_pending else now_iso,
-                "created_at": now_iso,
-                "items": prepared_items,
-            }
+        order_mem_record["id"] = created_order_id
+        order_mem_record["order_id"] = created_order_id
+        order_mem_record["order_number"] = f"ORD-{created_order_id}"
+        _MEM_ORDERS.appendleft(order_mem_record)
+
+    # COD parity: clear Supabase `cart_items` immediately on confirmed COD checkout!
+    if not is_stripe_pending:
+        clear_user_cart_everywhere_sync(
+            user_id=resolved_user_id,
+            user_email=clean_email,
         )
 
     receipt_token = generate_order_receipt_token(created_order_id, clean_email)
     response_body = {
         "status": "pending_payment" if is_stripe_pending else "success",
         "order_id": created_order_id,
+        "order_number": f"ORD-{created_order_id}",
         "receipt_token": receipt_token,
         "payment_method": "STRIPE" if is_stripe_pending else "COD",
-        "payment_status": "pending" if is_stripe_pending else "cod_confirmed",
+        "payment_status": initial_pay_status,
         "subtotal_amount": round(subtotal_amount, 2),
         "discount_amount": discount,
         "tax_amount": tax,
         "total_charged": final_total,
         "promo_code": applied_promo_code,
+        "cart_cleared": not is_stripe_pending,
         "fulfillment_routing": fulfillment_summary,
+        "order": dict(order_mem_record),
     }
     if clean_idem:
         _ORDER_IDEMPOTENCY_CACHE.set(clean_idem, dict(response_body))
@@ -742,6 +1351,7 @@ async def process_checkout(
     payload: CheckoutRequest,
     background_tasks: BackgroundTasks,
     idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key", max_length=128),
+    current_user: Optional[User] = Depends(get_optional_current_user),
 ):
     """
     Non-blocking, oversell-proof order checkout supporting `Idempotency-Key` headers.
@@ -755,6 +1365,7 @@ async def process_checkout(
             status_code=422, detail="Enter a valid customer email address."
         )
 
+    auth_uid = current_user.id if current_user is not None else None
     clean_idem = (idempotency_key or "").strip()[:128] or None
     if clean_idem:
         cached = _ORDER_IDEMPOTENCY_CACHE.get(clean_idem)
@@ -764,7 +1375,7 @@ async def process_checkout(
             return resp
         response_body, was_replay, created_order_id = await _ORDER_IDEMPOTENCY_FLIGHT.get_or_load_sync(
             f"idem:{clean_idem}",
-            lambda: _execute_checkout_sync(payload, clean_email, clean_idem),
+            lambda: _execute_checkout_sync(payload, clean_email, clean_idem, auth_uid),
             ttl=86400.0,
         )
     else:
@@ -773,6 +1384,7 @@ async def process_checkout(
             payload,
             clean_email,
             None,
+            auth_uid,
         )
 
     is_stripe_pending = (payload.payment_method or "COD").strip().upper() == "STRIPE"
@@ -792,6 +1404,123 @@ async def process_checkout(
     return response_body
 
 
+def _query_customer_orders_sync(
+    *,
+    clean_email: str,
+    user_id: Optional[int] = None,
+    include_drafts: bool = False,
+) -> list[dict[str, Any]]:
+    """Shared self-healing customer order query matching by `user_id` OR `LOWER(customer_email)`."""
+    # Trigger Path #3: Reconcile any recently paid pending Stripe sessions first!
+    reconcile_recent_pending_stripe_orders_sync(user_id=user_id, user_email=clean_email)
+
+    with _MEM_ORDERS_LOCK:
+        mem_by_id: dict[int, dict[str, Any]] = {}
+        for o in _MEM_ORDERS:
+            oid = int(o.get("order_id") or o.get("id") or 0)
+            if not oid:
+                continue
+            matches = (
+                user_id is not None and o.get("user_id") is not None and int(o["user_id"]) == int(user_id)
+            ) or (clean_email and str(o.get("customer_email") or "").strip().lower() == clean_email)
+            if matches:
+                mem_by_id[oid] = dict(o)
+
+    db_rows_by_id: dict[int, dict[str, Any]] = {}
+    try:
+        if clean_email:
+            email_res = execute_supabase_with_retry(
+                lambda c: c.table("orders")
+                .select("*")
+                .ilike("customer_email", clean_email)
+                .order("id", desc=True)
+                .limit(50)
+                .execute()
+            )
+            for r in email_res.data or []:
+                if isinstance(r, dict) and r.get("id"):
+                    db_rows_by_id[int(r["id"])] = r
+
+        if user_id is not None and int(user_id) > 0:
+            try:
+                uid_res = execute_supabase_with_retry(
+                    lambda c: c.table("orders")
+                    .select("*")
+                    .eq("user_id", int(user_id))
+                    .order("id", desc=True)
+                    .limit(50)
+                    .execute()
+                )
+                for r in uid_res.data or []:
+                    if isinstance(r, dict) and r.get("id"):
+                        db_rows_by_id[int(r["id"])] = r
+            except Exception:
+                pass
+    except Exception as exc:
+        logger.warning("Order history HTTPS query fallback: %s", exc)
+
+    order_ids = sorted(db_rows_by_id.keys(), reverse=True)
+    items_by_order: dict[int, list[dict[str, Any]]] = {}
+    if order_ids:
+        try:
+            items_res = execute_supabase_with_retry(
+                lambda c: c.table("order_items")
+                .select("*")
+                .in_("order_id", order_ids)
+                .execute()
+            )
+            for raw_item in items_res.data or []:
+                if isinstance(raw_item, dict) and raw_item.get("order_id"):
+                    items_by_order.setdefault(int(raw_item["order_id"]), []).append(raw_item)
+        except Exception:
+            pass
+
+    result: list[dict[str, Any]] = []
+    seen_ids: set[int] = set()
+    for oid in order_ids:
+        seen_ids.add(oid)
+        serialized = _serialize_db_order_with_items(
+            db_rows_by_id[oid],
+            items_by_order.get(oid, []),
+            mem_by_id.get(oid),
+        )
+        if include_drafts or _is_order_visible_in_customer_history(serialized):
+            result.append(serialized)
+
+    for oid, mem_order in sorted(mem_by_id.items(), key=lambda kv: kv[0], reverse=True):
+        if oid not in seen_ids:
+            serialized_mem = _serialize_db_order_with_items(
+                mem_order,
+                list(mem_order.get("items") or []),
+                mem_order,
+            )
+            if include_drafts or _is_order_visible_in_customer_history(serialized_mem):
+                result.insert(0, serialized_mem)
+
+    result.sort(key=lambda r: int(r.get("order_id") or 0), reverse=True)
+    return result
+
+
+@router.get("/api/v1/orders/my")
+@router.get("/api/orders/my")
+def get_my_orders(
+    include_drafts: bool = Query(default=False),
+    current_user: User = Depends(get_current_user),
+):
+    """Standardized customer Order Tracking endpoint (self-heals pending Stripe sessions)."""
+    clean_email = (current_user.email or "").strip().lower()
+    orders_list = _query_customer_orders_sync(
+        clean_email=clean_email,
+        user_id=current_user.id,
+        include_drafts=include_drafts,
+    )
+    return {
+        "customer_email": clean_email,
+        "user_id": current_user.id,
+        "orders": orders_list,
+    }
+
+
 @router.get("/api/orders/history/{customer_email}")
 def get_order_history(
     customer_email: str,
@@ -806,118 +1535,25 @@ def get_order_history(
     if not clean_email:
         return {"customer_email": customer_email, "orders": []}
 
-    if (
-        resolve_user_role(current_user) != "admin"
-        and current_user.email.strip().lower() != clean_email
-    ):
+    is_admin = resolve_user_role(current_user) == "admin"
+    caller_email = (current_user.email or "").strip().lower()
+    if not is_admin and caller_email != clean_email:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You can only view your own order history.",
         )
 
-    with _MEM_ORDERS_LOCK:
-        mem_by_id = {
-            int(o["order_id"]): o
-            for o in _MEM_ORDERS
-            if str(o.get("customer_email") or "").lower() == clean_email
-        }
-
-    result: list[dict[str, Any]] = []
-    seen_ids: set[int] = set()
-
-    try:
-        client = get_supabase_client()
-        orders_res = (
-            client.table("orders")
-            .select("*")
-            .ilike("customer_email", clean_email)
-            .order("id", desc=True)
-            .limit(40)
-            .execute()
-        )
-        db_orders = orders_res.data or []
-        order_ids = [int(o["id"]) for o in db_orders if isinstance(o, dict) and o.get("id")]
-
-        items_by_order: dict[int, list[dict[str, Any]]] = {}
-        if order_ids:
-            items_res = (
-                client.table("order_items")
-                .select("*")
-                .in_("order_id", order_ids)
-                .execute()
-            )
-            for raw_item in items_res.data or []:
-                if not isinstance(raw_item, dict):
-                    continue
-                oid = int(raw_item.get("order_id") or 0)
-                pid = int(raw_item.get("product_id") or 0)
-                prod = fetch_product_by_id_https(pid)
-                items_by_order.setdefault(oid, []).append(
-                    {
-                        "product_id": pid,
-                        "product_name": (
-                            prod.get("name") if prod else f"Product #{pid}"
-                        ),
-                        "quantity": int(raw_item.get("quantity") or 1),
-                        "unit_price": float(raw_item.get("unit_price") or 0.0),
-                        "selected_variant": raw_item.get("selected_variant"),
-                        "selected_addons": (
-                            json.loads(raw_item["selected_addons"])
-                            if isinstance(raw_item.get("selected_addons"), str)
-                            and raw_item["selected_addons"].startswith("[")
-                            else (raw_item.get("selected_addons") or [])
-                        ),
-                        "pricing_mode": raw_item.get("pricing_mode") or "B2C",
-                        "fulfillment_type": raw_item.get("fulfillment_type") or "IN_HOUSE",
-                        "dispatch_status": raw_item.get("dispatch_status") or "QUEUED_FOR_PACKING",
-                        "tracking_number": raw_item.get("tracking_number") or f"LOCAL-PK-{pid}-001",
-                    }
-                )
-
-        for o in db_orders:
-            oid = int(o["id"])
-            seen_ids.add(oid)
-            mem_match = mem_by_id.get(oid, {})
-            result.append(
-                {
-                    "order_id": oid,
-                    "customer_name": o.get("customer_name") or mem_match.get("customer_name") or clean_email,
-                    "customer_email": clean_email,
-                    "total_amount": float(o.get("total_amount") or 0.0),
-                    "subtotal_amount": float(
-                        o.get("subtotal_amount")
-                        or mem_match.get("subtotal_amount")
-                        or o.get("total_amount")
-                        or 0.0
-                    ),
-                    "discount_amount": float(
-                        o.get("discount_amount")
-                        or mem_match.get("discount_amount")
-                        or 0.0
-                    ),
-                    "tax_amount": float(
-                        o.get("tax_amount") or mem_match.get("tax_amount") or 0.0
-                    ),
-                    "promo_code": o.get("promo_code") or mem_match.get("promo_code"),
-                    "shipping_address": o.get("shipping_address") or "",
-                    "city": o.get("city") or "",
-                    "country": o.get("country") or "Pakistan",
-                    "postal_code": o.get("postal_code") or "",
-                    "created_at": str(o.get("created_at") or ""),
-                    "items": mem_match.get("items") or items_by_order.get(oid, []),
-                }
-            )
-    except Exception as exc:
-        logger.warning("Order history HTTPS query fallback: %s", exc)
-
-    for oid, mem_order in mem_by_id.items():
-        if oid not in seen_ids:
-            result.insert(0, mem_order)
-
-    return {"customer_email": customer_email, "orders": result}
+    uid_for_query = current_user.id if caller_email == clean_email else None
+    orders_list = _query_customer_orders_sync(
+        clean_email=clean_email,
+        user_id=uid_for_query,
+        include_drafts=False,
+    )
+    return {"customer_email": clean_email, "orders": orders_list}
 
 
 @router.get("/api/orders/detail/{order_id}")
+@router.get("/api/v1/orders/{order_id}")
 def get_single_order_detail(
     order_id: int,
     receipt_token: Optional[str] = Query(default=None, max_length=128),
@@ -925,7 +1561,7 @@ def get_single_order_detail(
 ):
     """
     Anti-IDOR order lookup: requires either an authenticated JWT matching the order's
-    customer_email (or admin role), OR a valid HMAC-SHA256 receipt_token issued at checkout.
+    customer_email / user_id (or admin role), OR a valid HMAC-SHA256 receipt_token.
     """
     if current_user is None and not (receipt_token and receipt_token.strip()):
         raise HTTPException(
@@ -938,12 +1574,19 @@ def get_single_order_detail(
         raise HTTPException(status_code=404, detail=f"Order #{order_id} not found.")
 
     order_email = str(record.get("customer_email") or "").strip().lower()
+    order_uid = record.get("user_id")
     has_valid_token = verify_order_receipt_token(order_id, order_email, receipt_token)
 
     if current_user is not None:
         caller_role = resolve_user_role(current_user)
         caller_email = (current_user.email or "").strip().lower()
-        if caller_role == "admin" or (caller_email and caller_email == order_email) or has_valid_token:
+        same_uid = order_uid is not None and int(order_uid) == int(current_user.id)
+        if (
+            caller_role == "admin"
+            or same_uid
+            or (caller_email and caller_email == order_email)
+            or has_valid_token
+        ):
             return {"order": record}
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -971,34 +1614,50 @@ def list_all_orders_admin(
         raise HTTPException(status_code=403, detail="Admin access required.")
 
     with _MEM_ORDERS_LOCK:
-        mem_list = [dict(o) for o in _MEM_ORDERS]
+        mem_by_id = {
+            int(o["order_id"]): dict(o)
+            for o in _MEM_ORDERS
+            if o.get("order_id")
+        }
 
-    seen = {int(o["order_id"]) for o in mem_list if o.get("order_id")}
+    out_list: list[dict[str, Any]] = []
+    seen: set[int] = set()
     try:
-        client = get_supabase_client()
-        res = client.table("orders").select("*").order("id", desc=True).limit(100).execute()
-        for row in res.data or []:
+        res = execute_supabase_with_retry(
+            lambda c: c.table("orders").select("*").order("id", desc=True).limit(100).execute()
+        )
+        db_rows = [r for r in (res.data or []) if isinstance(r, dict) and r.get("id")]
+        oids = [int(r["id"]) for r in db_rows]
+        items_map: dict[int, list[dict[str, Any]]] = {}
+        if oids:
+            it_res = execute_supabase_with_retry(
+                lambda c: c.table("order_items").select("*").in_("order_id", oids).execute()
+            )
+            for it in it_res.data or []:
+                if isinstance(it, dict) and it.get("order_id"):
+                    items_map.setdefault(int(it["order_id"]), []).append(it)
+
+        for row in db_rows:
             oid = int(row["id"])
-            if oid not in seen:
-                mem_list.append(
-                    {
-                        "id": oid,
-                        "order_id": oid,
-                        "customer_name": row.get("customer_name") or "Customer",
-                        "customer_email": row.get("customer_email") or "",
-                        "total_amount": float(row.get("total_amount") or 0.0),
-                        "status": row.get("payment_status") or "Confirmed",
-                        "promo_code": row.get("promo_code"),
-                        "created_at": str(row.get("created_at") or ""),
-                        "items": [],
-                    }
-                )
+            seen.add(oid)
+            serialized = _serialize_db_order_with_items(
+                row,
+                items_map.get(oid, []),
+                mem_by_id.get(oid),
+            )
+            if _is_order_visible_in_customer_history(serialized):
+                out_list.append(serialized)
     except Exception:
         pass
-    return {"orders": mem_list}
+
+    for oid, mem_ord in sorted(mem_by_id.items(), key=lambda kv: kv[0], reverse=True):
+        if oid not in seen and _is_order_visible_in_customer_history(mem_ord):
+            out_list.insert(0, mem_ord)
+    return {"orders": out_list}
 
 
 @router.put("/api/orders/admin/{order_id}/status")
+@router.patch("/api/v1/admin/orders/{order_id}")
 def update_order_status_admin(
     order_id: int,
     payload: OrderStatusUpdate,
@@ -1007,15 +1666,52 @@ def update_order_status_admin(
     if resolve_user_role(current_user) != "admin":
         raise HTTPException(status_code=403, detail="Admin access required.")
 
+    clean_status = payload.status.strip()
+    dispatch_map = {
+        "confirmed": "QUEUED_FOR_PACKING",
+        "processing": "PROCESSING",
+        "packed": "PACKED",
+        "shipped": "SHIPPED",
+        "delivered": "DELIVERED",
+        "cancelled": "CANCELLED",
+    }
+    next_dispatch = dispatch_map.get(clean_status.lower(), clean_status.upper())
+
     with _MEM_ORDERS_LOCK:
         for o in _MEM_ORDERS:
             if int(o.get("order_id") or o.get("id") or 0) == int(order_id):
-                o["status"] = payload.status.strip()
+                o["status"] = clean_status
+                for it in o.get("items") or []:
+                    it["dispatch_status"] = next_dispatch
                 break
 
+    # Update `orders.status` first; only fall back to `payment_status` if `status` column isn't migrated
     try:
-        client = get_supabase_client()
-        client.table("orders").update({"payment_status": payload.status.strip()}).eq("id", int(order_id)).execute()
+        execute_supabase_with_retry(
+            lambda c: c.table("orders").update({"status": clean_status}).eq("id", int(order_id)).execute()
+        )
+    except Exception:
+        try:
+            execute_supabase_with_retry(
+                lambda c: c.table("orders").update({"payment_status": clean_status}).eq("id", int(order_id)).execute()
+            )
+        except Exception:
+            pass
+
+    # Synchronize `order_items.dispatch_status` so Customer Order Tracking reflects Admin status live!
+    try:
+        execute_supabase_with_retry(
+            lambda c: c.table("order_items")
+            .update({"dispatch_status": next_dispatch})
+            .eq("order_id", int(order_id))
+            .execute()
+        )
     except Exception:
         pass
-    return {"status": "updated", "order_id": order_id, "new_status": payload.status.strip()}
+
+    return {
+        "status": "updated",
+        "order_id": order_id,
+        "new_status": clean_status,
+        "dispatch_status": next_dispatch,
+    }

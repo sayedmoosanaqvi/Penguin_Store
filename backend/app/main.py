@@ -90,11 +90,21 @@ if not SUPABASE_URL or not SUPABASE_KEY:
         "Configure SUPABASE_URL and SUPABASE_SERVICE_KEY."
     )
 
-supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
+
+class _ThreadSafeSupabaseProxy:
+    """Delegates all attribute access to the current thread's HTTP/1.1 Supabase client."""
+
+    def __getattr__(self, name: str) -> Any:
+        from .core.supabase_rest import get_supabase_client
+
+        return getattr(get_supabase_client(), name)
+
+
+supabase: Any = _ThreadSafeSupabaseProxy()
 
 
 async def _warmup_ai_engines() -> None:
-    """Pre-load Supabase HTTPS cache, ResNet-50 ONNX, and RAG chunks asynchronously."""
+    """Pre-load Supabase HTTPS cache, RAG chunks, and (optionally) local ONNX asynchronously."""
     try:
         from .core.supabase_rest import (
             fetch_3d_showcase_https,
@@ -109,11 +119,17 @@ async def _warmup_ai_engines() -> None:
 
     try:
         from .agent.rag import load_knowledge_chunks
-        from .vector_service import warmup_vision_model
 
         await run_in_threadpool(load_knowledge_chunks)
-        await run_in_threadpool(warmup_vision_model)
-        logger.info("AI engines warmed up at startup.")
+        if settings.ENABLE_LOCAL_RESNET_ONNX:
+            from .vector_service import warmup_vision_model
+
+            await run_in_threadpool(warmup_vision_model)
+            logger.info("AI engines (RAG + ResNet-50 ONNX) warmed up at startup.")
+        else:
+            logger.info(
+                "AI engines warmed up (Render 512 MB safe mode: Groq Vision + RRF active)."
+            )
     except Exception:
         logger.debug("AI startup warmup skipped or deferred.", exc_info=True)
 
@@ -134,21 +150,34 @@ app = FastAPI(
         "Enterprise AI-powered e-commerce platform with strict RBAC, "
         "Supabase PostgreSQL + Storage, visual search, CTRL-X agents, and Premium 3D."
     ),
-    version="2.2.0",
+    version="2.3.0",
     lifespan=app_lifespan,
     default_response_class=ORJSONResponse,
 )
 
-configure_cors(app)
-app.add_middleware(GZipMiddleware, minimum_size=500)
+# Register inner HTTP/GZip middlewares first, then CORSMiddleware LAST so CORS
+# wraps outermost around every route, 401/403/429 response, and 500 error handler.
 app.middleware("http")(security_and_rate_limit_middleware)
+app.add_middleware(GZipMiddleware, minimum_size=500)
+configure_cors(app)
 
 
 @app.exception_handler(Exception)
-async def global_exception_handler(_request: Request, exc: Exception):
-    logger.exception("Unhandled server exception: %s", exc)
+async def global_exception_handler(request: Request, exc: Exception):
+    from .middleware.security import LOCAL_ORIGIN_REGEX
+
+    logger.exception("Unhandled server exception on %s %s: %s", request.method, request.url.path, exc)
+    headers: dict[str, str] = {}
+    origin = request.headers.get("origin", "").strip().rstrip("/")
+    if origin and (
+        origin in settings.allowed_origins or re.match(LOCAL_ORIGIN_REGEX, origin)
+    ):
+        headers["Access-Control-Allow-Origin"] = origin
+        headers["Access-Control-Allow-Credentials"] = "true"
+        headers["Vary"] = "Origin"
     return JSONResponse(
         status_code=500,
+        headers=headers,
         content={"detail": "An unexpected error occurred. Please try again shortly."},
     )
 
@@ -339,6 +368,26 @@ async def get_product_by_id(product_id: int):
     if product is None:
         raise HTTPException(status_code=404, detail="Product not found.")
     return product
+
+
+@app.put("/products/{product_id}", response_model=schemas.Product)
+@app.patch("/products/{product_id}", response_model=schemas.Product)
+def update_product_legacy(
+    product_id: int,
+    payload: schemas.ProductUpdate,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+    admin_user: User = Depends(require_role(["admin"])),
+):
+    from .api.v1.endpoints.products import update_product_v1
+
+    return update_product_v1(
+        product_id=product_id,
+        payload=payload,
+        background_tasks=background_tasks,
+        db=db,
+        admin_user=admin_user,
+    )
 
 
 @app.delete("/products/{product_id}", status_code=status.HTTP_200_OK)
@@ -565,17 +614,22 @@ async def upload_file_to_supabase(
         unique_filename = f"{uuid.uuid4().hex}{norm_ext}"
 
         def _upload_and_get_url() -> str:
-            supabase.storage.from_(PUBLIC_ASSET_BUCKET).upload(
-                path=unique_filename,
-                file=norm_bytes,
-                file_options={
-                    "content-type": content_type,
-                    "upsert": "false",
-                },
-            )
-            return supabase.storage.from_(PUBLIC_ASSET_BUCKET).get_public_url(
-                unique_filename
-            )
+            from .core.supabase_rest import execute_supabase_with_retry
+
+            def _op(client):
+                client.storage.from_(PUBLIC_ASSET_BUCKET).upload(
+                    path=unique_filename,
+                    file=norm_bytes,
+                    file_options={
+                        "content-type": content_type,
+                        "upsert": "false",
+                    },
+                )
+                return client.storage.from_(PUBLIC_ASSET_BUCKET).get_public_url(
+                    unique_filename
+                )
+
+            return execute_supabase_with_retry(_op)
 
         file_url = await run_in_threadpool(_upload_and_get_url)
 
@@ -601,6 +655,12 @@ async def upload_file_to_supabase(
 # ===========================================================================
 
 app.add_api_route(
+    "/api/v1/search/visual",
+    visual_search.visual_product_search,
+    methods=["POST"],
+    tags=["API v1"],
+)
+app.add_api_route(
     "/api/v1/orders/",
     orders.process_checkout,
     methods=["POST"],
@@ -618,11 +678,19 @@ app.add_api_route(
 def get_v1_cart(
     current_user: User = Depends(get_current_user),
 ):
-    from .core.supabase_rest import fetch_product_by_id_https, get_supabase_client
+    from .core.supabase_rest import execute_supabase_with_retry, fetch_product_by_id_https
 
-    client = get_supabase_client()
-    res = (
-        client.table("cart_items")
+    # Self-heal any recently paid Stripe session BEFORE reading cart_items!
+    try:
+        orders.reconcile_recent_pending_stripe_orders_sync(
+            user_id=current_user.id,
+            user_email=current_user.email,
+        )
+    except Exception:
+        pass
+
+    res = execute_supabase_with_retry(
+        lambda c: c.table("cart_items")
         .select("product_id,quantity,selected_variant")
         .eq("user_id", current_user.id)
         .execute()
@@ -636,13 +704,20 @@ def get_v1_cart(
         }
 
     items_out = []
+    ghost_pids: list[int] = []
     subtotal = 0.0
     for row in rows:
         pid = int(row.get("product_id") or 0)
         p = fetch_product_by_id_https(pid)
         if not p:
+            if pid > 0:
+                ghost_pids.append(pid)
             continue
-        qty = int(row.get("quantity") or 1)
+        avail_stock = int(p.get("stock") if p.get("stock") is not None else 50)
+        if avail_stock <= 0:
+            ghost_pids.append(pid)
+            continue
+        qty = min(avail_stock, max(1, int(row.get("quantity") or 1)))
         price_val = float(p.get("price") or 0.0)
         line_total = round(price_val * qty, 2)
         subtotal += line_total
@@ -653,18 +728,42 @@ def get_v1_cart(
                 "price": price_val,
                 "image_url": p.get("image_url") or "",
                 "category": p.get("category") or "CATALOG",
-                "stock": int(p.get("stock") if p.get("stock") is not None else 50),
+                "stock": avail_stock,
                 "quantity": qty,
                 "selected_variant": row.get("selected_variant") or "",
                 "line_total": line_total,
             }
         )
 
+    # Auto-prune deleted or out-of-stock ghost cart rows in Supabase
+    if ghost_pids:
+        try:
+            execute_supabase_with_retry(
+                lambda c: c.table("cart_items")
+                .delete()
+                .eq("user_id", current_user.id)
+                .in_("product_id", ghost_pids)
+                .execute()
+            )
+        except Exception:
+            pass
+
     return {
         "user_email": current_user.email.strip().lower(),
         "items": items_out,
         "subtotal": round(subtotal, 2),
     }
+
+
+@app.delete("/api/v1/cart/", tags=["API v1"])
+def clear_v1_cart(
+    current_user: User = Depends(get_current_user),
+):
+    orders.clear_user_cart_everywhere_sync(
+        user_id=current_user.id,
+        user_email=current_user.email,
+    )
+    return {"status": "cleared", "item_count": 0}
 
 
 @app.post("/api/v1/cart/", tags=["API v1"])

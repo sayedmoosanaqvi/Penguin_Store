@@ -219,6 +219,23 @@ final GoRouter appRouter = GoRouter(
       builder: (context, state) => const AddressesScreen(),
     ),
     GoRoute(
+      path: '/payment-success',
+      builder: (context, state) {
+        final sessionId = state.uri.queryParameters['session_id'];
+        final orderId = int.tryParse(
+          state.uri.queryParameters['order_id'] ?? '',
+        );
+        final mode = state.uri.queryParameters['mode'];
+        final receiptToken = state.uri.queryParameters['receipt_token'];
+        return CheckoutSuccessScreen(
+          sessionId: sessionId,
+          orderId: orderId,
+          mode: mode,
+          receiptToken: receiptToken,
+        );
+      },
+    ),
+    GoRoute(
       path: '/checkout-success',
       builder: (context, state) {
         final sessionId = state.uri.queryParameters['session_id'];
@@ -250,6 +267,15 @@ final GoRouter appRouter = GoRouter(
           mode: mode,
           receiptToken: receiptToken,
         );
+      },
+    ),
+    GoRoute(
+      path: '/payment-cancel',
+      builder: (context, state) {
+        final orderId = int.tryParse(
+          state.uri.queryParameters['order_id'] ?? '',
+        );
+        return CheckoutCancelScreen(orderId: orderId);
       },
     ),
     GoRoute(

@@ -60,6 +60,7 @@ class CartProvider with ChangeNotifier {
   String? _promoDescription;
   Timer? _syncDebounceTimer;
   Future<void>? _syncInflight;
+  bool _hasUnsyncedLocalEdits = false;
 
   CartProvider() {
     _loadFromStorage();
@@ -245,16 +246,38 @@ class CartProvider with ChangeNotifier {
     } catch (_) {}
   }
 
-  /// Called on login/app boot when user already has an authenticated JWT.
-  /// Deduplicates concurrent in-flight sync calls.
-  Future<void> syncWithServer() {
+  /// Called on login/app boot when user has an authenticated JWT.
+  /// When [mergeGuestAdditions] is false (default on page reload / Stripe return),
+  /// the Supabase backend cart is 100% authoritative—if the server cart was cleared
+  /// after Stripe/COD fulfillment, stale local items are wiped immediately.
+  Future<void> syncWithServer({bool mergeGuestAdditions = false}) {
     if (_syncInflight != null) return _syncInflight!;
-    final fut = _syncWithServerInternal();
+    final fut = _syncWithServerInternal(
+      mergeGuestAdditions: mergeGuestAdditions,
+    );
     _syncInflight = fut.whenComplete(() => _syncInflight = null);
     return _syncInflight!;
   }
 
-  Future<void> _syncWithServerInternal() async {
+  Future<void> _saveLocalOnly() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (_items.isEmpty) {
+        await prefs.remove(_storageKey);
+      } else {
+        final encoded = jsonEncode({
+          'items': _items.values.map((e) => e.toJson()).toList(),
+          if (_appliedPromoCode != null) 'promo_code': _appliedPromoCode,
+          if (_promoDescription != null) 'promo_desc': _promoDescription,
+        });
+        await prefs.setString(_storageKey, encoded);
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _syncWithServerInternal({
+    required bool mergeGuestAdditions,
+  }) async {
     try {
       final token = (await SecureStorageService.getToken())?.trim();
       if (token == null || token.isEmpty) return;
@@ -273,45 +296,73 @@ class CartProvider with ChangeNotifier {
       final decoded = jsonDecode(res.body) as Map;
       final serverList = decoded['items'] as List? ?? [];
 
-      if (serverList.isEmpty && _items.isNotEmpty) {
+      // Only push local items to an empty server cart when the user explicitly
+      // added items as a guest during THIS live session and just signed in.
+      if (mergeGuestAdditions && _hasUnsyncedLocalEdits && _items.isNotEmpty) {
+        _hasUnsyncedLocalEdits = false;
+        for (final entry in serverList.whereType<Map>()) {
+          final pid = (entry['product_id'] as num?)?.toInt();
+          if (pid == null || _items.containsKey(pid)) continue;
+          _items[pid] = _cartItemFromServerEntry(entry, pid);
+        }
+        notifyListeners();
         await _saveAndSync();
         return;
       }
 
-      bool merged = false;
+      // Authoritative backend sync (prevents stale SharedPreferences cart resurrection!)
+      _syncDebounceTimer?.cancel();
+      _hasUnsyncedLocalEdits = false;
+      final nextItems = <int, CartItem>{};
       for (final entry in serverList.whereType<Map>()) {
         final pid = (entry['product_id'] as num?)?.toInt();
         if (pid == null) continue;
-        if (!_items.containsKey(pid)) {
-          _items[pid] = CartItem(
-            product: Product(
-              id: pid,
-              name: (entry['name'] ?? 'Product').toString(),
-              description: '',
-              price: (entry['price'] as num?)?.toDouble() ?? 0.0,
-              imageUrl:
-                  Product.resolveImageUrl(entry['image_url']?.toString()),
-              category: (entry['category'] ?? 'CATALOG').toString(),
-              rating: 4.8,
-              reviews: 0,
-            ),
-            quantity:
-                ((entry['quantity'] as num?)?.toInt() ?? 1).clamp(1, 500),
-            selectedVariant:
-                entry['selected_variant']?.toString().isNotEmpty == true
-                    ? entry['selected_variant'].toString()
-                    : null,
-          );
-          merged = true;
-        }
+        final prev = _items[pid];
+        final built = _cartItemFromServerEntry(entry, pid);
+        nextItems[pid] = prev != null
+            ? CartItem(
+                product: built.product,
+                quantity: built.quantity,
+                selectedVariant: built.selectedVariant ?? prev.selectedVariant,
+                selectedAddOns: prev.selectedAddOns,
+                customUnitPrice: prev.customUnitPrice,
+                pricingMode: prev.pricingMode,
+              )
+            : built;
       }
-      if (merged) {
-        notifyListeners();
-        await _saveAndSync();
+
+      _items
+        ..clear()
+        ..addAll(nextItems);
+      if (_items.isEmpty) {
+        _appliedPromoCode = null;
+        _promoDescription = null;
       }
+      notifyListeners();
+      await _saveLocalOnly();
     } catch (e) {
       debugPrint('Cart server sync skipped: $e');
     }
+  }
+
+  CartItem _cartItemFromServerEntry(Map<dynamic, dynamic> entry, int pid) {
+    return CartItem(
+      product: Product(
+        id: pid,
+        name: (entry['name'] ?? 'Product').toString(),
+        description: '',
+        price: (entry['price'] as num?)?.toDouble() ?? 0.0,
+        imageUrl: Product.resolveImageUrl(entry['image_url']?.toString()),
+        category: (entry['category'] ?? 'CATALOG').toString(),
+        rating: 4.8,
+        reviews: 0,
+        stock: ((entry['stock'] as num?)?.toInt() ?? 50),
+      ),
+      quantity: ((entry['quantity'] as num?)?.toInt() ?? 1).clamp(1, 500),
+      selectedVariant: entry['selected_variant']?.toString().isNotEmpty == true
+          ? entry['selected_variant'].toString()
+          : null,
+    );
   }
 
   void addToCart(
@@ -322,6 +373,7 @@ class CartProvider with ChangeNotifier {
     double? unitPrice,
     String pricingMode = 'B2C',
   }) {
+    _hasUnsyncedLocalEdits = true;
     final maxCap = product.stock > 0 ? product.stock.clamp(1, 500) : 500;
     final safeQty = quantity.clamp(1, maxCap);
     if (_items.containsKey(product.id)) {
@@ -357,6 +409,7 @@ class CartProvider with ChangeNotifier {
         ? existing.product.stock.clamp(1, 500)
         : 500;
     if (existing.quantity >= maxCap) return;
+    _hasUnsyncedLocalEdits = true;
     existing.quantity += 1;
     notifyListeners();
     _saveAndSync();
@@ -365,6 +418,7 @@ class CartProvider with ChangeNotifier {
   void decrementQuantity(int productId) {
     final existing = _items[productId];
     if (existing == null) return;
+    _hasUnsyncedLocalEdits = true;
     if (existing.quantity <= 1) {
       _items.remove(productId);
     } else {
@@ -376,12 +430,15 @@ class CartProvider with ChangeNotifier {
 
   void removeItem(int productId) {
     if (_items.remove(productId) != null) {
+      _hasUnsyncedLocalEdits = true;
       notifyListeners();
       _saveAndSync();
     }
   }
 
   void clear() {
+    _syncDebounceTimer?.cancel();
+    _hasUnsyncedLocalEdits = false;
     _items.clear();
     _appliedPromoCode = null;
     _promoDescription = null;
@@ -389,9 +446,44 @@ class CartProvider with ChangeNotifier {
     _saveAndSync();
   }
 
+  /// Atomically wipes local memory, SharedPreferences, AND Supabase `cart_items`
+  /// immediately after Stripe or COD fulfillment so cart badge drops to `0` permanently.
+  Future<void> clearLocalAndSync() async {
+    _syncDebounceTimer?.cancel();
+    _hasUnsyncedLocalEdits = false;
+    _items.clear();
+    _appliedPromoCode = null;
+    _promoDescription = null;
+    notifyListeners();
+
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove(_storageKey);
+    } catch (_) {}
+
+    try {
+      final token = (await SecureStorageService.getToken())?.trim();
+      if (token == null || token.isEmpty) return;
+      final delRes = await http
+          .delete(
+            Uri.parse('$_base/api/v1/cart/'),
+            headers: {
+              'Authorization': 'Bearer $token',
+              'Accept': 'application/json',
+            },
+          )
+          .timeout(const Duration(seconds: 10));
+      if (delRes.statusCode != 200) {
+        await _pushCartToServer();
+      }
+    } catch (_) {}
+  }
+
   /// Wipes local in-memory and SharedPreferences cart state on logout or 401 expiry
   /// without overwriting the user's server-side saved cart.
   Future<void> clearLocalSession() async {
+    _syncDebounceTimer?.cancel();
+    _hasUnsyncedLocalEdits = false;
     _items.clear();
     _appliedPromoCode = null;
     _promoDescription = null;

@@ -261,6 +261,17 @@ class _AddProductFormState extends State<_AddProductForm> {
     'Collectibles',
   ];
 
+  List<String> get _availableCategories {
+    final seen = <String>{..._categories};
+    for (final p in _catalogProducts) {
+      final c = p.category.trim();
+      if (c.isNotEmpty) seen.add(c);
+    }
+    final cur = _selectedCategory.trim();
+    if (cur.isNotEmpty) seen.add(cur);
+    return seen.toList();
+  }
+
   @override
   void initState() {
     super.initState();
@@ -337,8 +348,8 @@ class _AddProductFormState extends State<_AddProductForm> {
       _descriptionController.text = product.description;
       _priceController.text = product.price.toStringAsFixed(2);
       _stockController.text = product.stock.toString();
-      _selectedCategory = _categories.contains(product.category)
-          ? product.category
+      _selectedCategory = product.category.trim().isNotEmpty
+          ? product.category.trim()
           : _categories.first;
       _isFeatured = product.isFeatured;
       _selectedImageFile = null;
@@ -478,6 +489,11 @@ class _AddProductFormState extends State<_AddProductForm> {
           uploadedImageUrl = await _productService.uploadImage(
             _selectedImageFile!,
           );
+          if (uploadedImageUrl == null || uploadedImageUrl.isEmpty) {
+            throw Exception(
+              'Image upload failed. Please use a JPG, PNG, or WEBP under 10 MB.',
+            );
+          }
         } else if (_captured3DThumbnailBytes != null &&
             _selectedGlbBytes == null) {
           setState(() {
@@ -1075,6 +1091,9 @@ class _AddProductFormState extends State<_AddProductForm> {
 
                       if (_mode != _AdminProductMode.createNew) ...[
                         DropdownButtonFormField<int>(
+                          key: ValueKey(
+                            'admin-prod-select-${_mode.name}-${_selectedExistingProduct?.id ?? 0}',
+                          ),
                           initialValue: _catalogProducts
                               .where(
                                 (p) => p.id == _selectedExistingProduct?.id,
@@ -1139,16 +1158,31 @@ class _AddProductFormState extends State<_AddProductForm> {
                             const SizedBox(width: 12),
                             Expanded(
                               flex: 2,
-                              child: DropdownButton<String>(
-                                value: _categories.contains(_selectedCategory)
+                              child: DropdownButtonFormField<String>(
+                                key: ValueKey(
+                                  'admin-cat-$_selectedCategory-${_selectedExistingProduct?.id ?? 0}',
+                                ),
+                                initialValue:
+                                    _availableCategories.contains(
+                                      _selectedCategory,
+                                    )
                                     ? _selectedCategory
-                                    : _categories.first,
+                                    : _availableCategories.first,
                                 isExpanded: true,
-                                items: _categories
+                                decoration: InputDecoration(
+                                  labelText: 'Category',
+                                  border: OutlineInputBorder(
+                                    borderRadius: BorderRadius.circular(14),
+                                  ),
+                                ),
+                                items: _availableCategories
                                     .map(
                                       (c) => DropdownMenuItem(
                                         value: c,
-                                        child: Text(c),
+                                        child: Text(
+                                          c,
+                                          overflow: TextOverflow.ellipsis,
+                                        ),
                                       ),
                                     )
                                     .toList(),

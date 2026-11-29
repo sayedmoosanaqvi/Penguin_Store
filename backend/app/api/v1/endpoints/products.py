@@ -170,6 +170,7 @@ def create_product_v1(
 
 
 @router.put("/{product_id}", response_model=Product)
+@router.patch("/{product_id}", response_model=Product)
 def update_product_v1(
     product_id: int,
     payload: ProductUpdate,
@@ -179,30 +180,86 @@ def update_product_v1(
 ):
     from app.core.supabase_rest import (
         _normalize_product_dict,
+        execute_supabase_with_retry,
         fetch_product_by_id_https,
-        get_supabase_client,
         invalidate_supabase_rest_cache,
+        unmark_product_deleted,
     )
+    from app.routers import premium_3d
 
-    existing = fetch_product_by_id_https(product_id)
-    if existing is None:
-        raise HTTPException(status_code=404, detail="Product not found.")
+    # 1. Verify live row directly in Supabase (never fail on stale in-memory cache)
+    live_rows = execute_supabase_with_retry(
+        lambda c: c.table("products").select("*").eq("id", int(product_id)).limit(1).execute()
+    ).data or []
+    existing_raw = live_rows[0] if live_rows else fetch_product_by_id_https(product_id)
+    if existing_raw is None:
+        raise HTTPException(status_code=404, detail=f"Product #{product_id} was not found.")
 
-    updates = payload.model_dump(exclude_unset=True)
+    raw_updates = payload.model_dump(exclude_unset=True)
+    # Strip None values for non-nullable DB columns while permitting explicit nullable resets
+    nullable_keys = {"original_price", "discount_percent", "description"}
+    updates = {
+        k: v
+        for k, v in raw_updates.items()
+        if v is not None or k in nullable_keys
+    }
+    if "name" in updates and isinstance(updates["name"], str):
+        updates["name"] = updates["name"].strip()
+    if "category" in updates and isinstance(updates["category"], str):
+        updates["category"] = updates["category"].strip()
+
     if not updates:
-        return existing
+        return _normalize_product_dict(existing_raw)
 
     try:
-        client = get_supabase_client()
-        res = client.table("products").update(updates).eq("id", product_id).execute()
+        try:
+            res = execute_supabase_with_retry(
+                lambda c: c.table("products").update(updates).eq("id", int(product_id)).execute()
+            )
+        except Exception as col_exc:
+            # Graceful fallback if optional columns (`is_active` / `fulfillment_type`) aren't migrated yet
+            safe_core_keys = {
+                "name",
+                "description",
+                "price",
+                "original_price",
+                "image_url",
+                "category",
+                "discount_percent",
+                "is_featured",
+                "stock",
+            }
+            fallback_updates = {k: v for k, v in updates.items() if k in safe_core_keys}
+            if not fallback_updates or len(fallback_updates) == len(updates):
+                raise col_exc
+            res = execute_supabase_with_retry(
+                lambda c: c.table("products")
+                .update(fallback_updates)
+                .eq("id", int(product_id))
+                .execute()
+            )
+
         rows = res.data or []
+        if updates.get("is_active") is not False:
+            unmark_product_deleted(int(product_id))
         invalidate_supabase_rest_cache()
+        premium_3d.clear_signed_url_cache()
         background_tasks.add_task(visual_search.invalidate_visual_cache)
+
         if rows:
             return _normalize_product_dict(rows[0])
-        return fetch_product_by_id_https(product_id) or existing
-    except Exception:
-        raise HTTPException(status_code=409, detail="Product update conflict.")
+        refreshed = execute_supabase_with_retry(
+            lambda c: c.table("products").select("*").eq("id", int(product_id)).limit(1).execute()
+        ).data or []
+        return _normalize_product_dict(refreshed[0] if refreshed else existing_raw)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Admin product update failed for #%s: %s", product_id, exc)
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unable to update product #{product_id}: {str(exc)[:180]}",
+        ) from exc
 
 
 def execute_product_deletion(

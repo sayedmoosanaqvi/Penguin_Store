@@ -6,6 +6,7 @@ import 'package:http/http.dart' as http;
 import 'package:jwt_decoder/jwt_decoder.dart';
 import 'package:penguin_store/config/api_config.dart';
 import 'package:penguin_store/core/services/api_error_handler.dart';
+import 'package:penguin_store/core/services/app_notifier.dart';
 import 'package:penguin_store/core/services/secure_storage_service.dart';
 
 class AuthProvider with ChangeNotifier {
@@ -20,6 +21,8 @@ class AuthProvider with ChangeNotifier {
   String? _errorMessage;
 
   int _authRevision = 0;
+  Future<void>? _initFuture;
+  bool _justLoggedInInteractively = false;
 
   static const Duration _timeout = Duration(seconds: 25);
 
@@ -32,6 +35,27 @@ class AuthProvider with ChangeNotifier {
   String? get userEmail => _userEmail;
   String? get token => _token;
   String? get errorMessage => _errorMessage;
+
+  /// Consumed once by `_AuthSessionSyncBridge` so guest cart items merge ONLY
+  /// on explicit interactive login, never on browser page reload / Stripe return.
+  bool consumeInteractiveLoginFlag() {
+    final val = _justLoggedInInteractively;
+    _justLoggedInInteractively = false;
+    return val;
+  }
+
+  /// Waits for `tryAutoLogin()` session rehydration to complete before screens
+  /// fire authenticated requests after a browser reload or Stripe redirect.
+  Future<void> ensureInitialized() async {
+    final fut = _initFuture;
+    if (fut != null) {
+      await fut;
+      return;
+    }
+    if (_isInitializing) {
+      await tryAutoLogin();
+    }
+  }
 
   String get _baseUrl =>
       ApiConfig.baseUrl.replaceFirst(RegExp(r'/$'), '');
@@ -119,7 +143,13 @@ class AuthProvider with ChangeNotifier {
   }
 
   // Restore a saved session only after backend verification.
-  Future<void> tryAutoLogin() async {
+  Future<void> tryAutoLogin() {
+    final fut = _tryAutoLoginInternal();
+    _initFuture = fut;
+    return fut;
+  }
+
+  Future<void> _tryAutoLoginInternal() async {
     final revision = ++_authRevision;
 
     _isInitializing = true;
@@ -148,6 +178,9 @@ class AuthProvider with ChangeNotifier {
 
         if (revision == _authRevision) {
           _clearSession();
+          AppNotifier.showInfo(
+            'Your previous session expired. Please sign in again.',
+          );
         }
 
         return;
@@ -182,6 +215,7 @@ class AuthProvider with ChangeNotifier {
 
         _errorMessage =
             'Your previous session expired. Please log in again.';
+        AppNotifier.showInfo(_errorMessage!);
         return;
       }
 
@@ -324,10 +358,12 @@ class AuthProvider with ChangeNotifier {
         return false;
       }
 
+      _justLoggedInInteractively = true;
       if (!_applyVerifiedSession(
         accessToken,
         profile,
       )) {
+        _justLoggedInInteractively = false;
         await SecureStorageService.deleteToken();
         _errorMessage =
             'The server returned an invalid user profile.';

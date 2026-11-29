@@ -7,6 +7,7 @@ import 'package:penguin_store/features/shop/providers/cart_provider.dart';
 import 'package:penguin_store/features/shop/providers/currency_provider.dart';
 import 'package:penguin_store/features/shop/providers/product_provider.dart';
 import 'package:penguin_store/features/shop/providers/shop_state_provider.dart';
+import 'package:penguin_store/features/shop/services/stripe_payment_service.dart';
 import 'package:penguin_store/features/shop/widgets/voice_concierge_overlay.dart';
 import 'package:penguin_store/helpers/shared_preferences.dart';
 import 'package:penguin_store/helpers/theme_provider.dart';
@@ -143,9 +144,19 @@ class _AuthSessionSyncBridgeState extends State<_AuthSessionSyncBridge> {
     if (token != null && token.isNotEmpty && token != _lastSyncedToken) {
       _lastSyncedToken = token;
       final email = auth.userEmail;
-      Future.microtask(() {
+      final mergeGuest = auth.consumeInteractiveLoginFlag();
+      Future.microtask(() async {
         if (!mounted) return;
-        context.read<CartProvider>().syncWithServer();
+        final recovered = await StripePaymentService.recoverPendingSessionIfAny();
+        if (!mounted) return;
+        if (recovered != null && recovered['paid'] == true) {
+          await context.read<CartProvider>().clearLocalAndSync();
+        } else {
+          await context.read<CartProvider>().syncWithServer(
+                mergeGuestAdditions: mergeGuest,
+              );
+        }
+        if (!mounted) return;
         context.read<ShopStateProvider>().syncFromServer(userEmail: email);
       });
     } else if (!auth.isAuthenticated && _lastSyncedToken != null) {

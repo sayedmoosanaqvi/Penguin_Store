@@ -70,17 +70,14 @@ def reset_rate_limiter_for_tests() -> None:
         _RATE_BUCKETS.clear()
 
 
-def configure_cors(app: FastAPI) -> None:
-    local_origin_regex = (
-        r"^http://(localhost|127\.0\.0\.1)(:\d+)?$"
-        if not settings.IS_PRODUCTION
-        else None
-    )
+LOCAL_ORIGIN_REGEX = r"^https?://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$"
 
+
+def configure_cors(app: FastAPI) -> None:
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.allowed_origins,
-        allow_origin_regex=local_origin_regex,
+        allow_origin_regex=LOCAL_ORIGIN_REGEX,
         allow_credentials=True,
         allow_methods=[
             "GET",
@@ -89,18 +86,15 @@ def configure_cors(app: FastAPI) -> None:
             "PATCH",
             "DELETE",
             "OPTIONS",
+            "HEAD",
         ],
-        allow_headers=[
-            "Authorization",
-            "Content-Type",
-            "Accept",
-            "X-Agent-Key",
-            "X-Requested-With",
-            "Idempotency-Key",
+        allow_headers=["*"],
+        expose_headers=[
+            "X-Total-Count",
+            "Retry-After",
             "MCP-Protocol-Version",
-            "Mcp-Method",
-            "Mcp-Name",
         ],
+        max_age=3600,
     )
 
 
@@ -135,6 +129,10 @@ def _evict_stale_buckets_locked(now: float, max_window: float = 60.0) -> None:
 
 
 async def security_and_rate_limit_middleware(request: Request, call_next):
+    # Always pass CORS preflight OPTIONS immediately without rate-limiting or auth interference
+    if request.method.upper() == "OPTIONS":
+        return await call_next(request)
+
     path = request.url.path
     rule = _match_rate_rule(request.method, path)
     if rule is not None:

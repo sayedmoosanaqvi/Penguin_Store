@@ -18,16 +18,19 @@ Designed for:
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import os
 from collections import OrderedDict
 from io import BytesIO
 from threading import Lock
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
-from fastembed import ImageEmbedding
 from PIL import Image, ImageFilter, ImageOps
+
+if TYPE_CHECKING:
+    from fastembed import ImageEmbedding
 
 MODEL_NAME = "Qdrant/resnet50-onnx"
 EXPECTED_DIMENSION = 2048
@@ -270,13 +273,15 @@ class ImageVectorService:
         """Pre-load the ONNX ResNet-50 model once at server startup."""
         self._get_model()
 
-    def _get_model(self) -> ImageEmbedding:
+    def _get_model(self) -> Any:
         if self._model is not None:
             return self._model
 
         with self._model_lock:
             if self._model is not None:
                 return self._model
+
+            from fastembed import ImageEmbedding
 
             os.makedirs(CACHE_DIR, exist_ok=True)
 
@@ -444,6 +449,73 @@ def generate_image_vector(image_bytes: bytes) -> list[float]:
 
 def analyze_and_embed_query(image_bytes: bytes) -> dict[str, Any]:
     return image_service.analyze_and_embed_query(image_bytes)
+
+
+def _infer_dominant_color_name(img: Image.Image) -> str:
+    """Estimate dominant foreground color name from central crop using pure NumPy."""
+    w, h = img.size
+    crop = img.crop((int(w * 0.2), int(h * 0.2), max(1, int(w * 0.8)), max(1, int(h * 0.8))))
+    small = np.asarray(crop.resize((32, 32), Image.Resampling.BILINEAR), dtype=np.float32)
+    crop.close()
+    pixels = small.reshape(-1, 3)
+    # Ignore near-white studio background pixels when foreground pixels exist
+    non_bg = pixels[np.mean(pixels, axis=1) < 242.0]
+    sample = non_bg if len(non_bg) >= 24 else pixels
+    r, g, b = [float(x) for x in np.median(sample, axis=0)]
+
+    mx, mn = max(r, g, b), min(r, g, b)
+    sat = (mx - mn) / (mx + 1e-6)
+    if mx > 225 and sat < 0.12:
+        return "white"
+    if mx < 48:
+        return "black"
+    if sat < 0.14:
+        return "silver" if mx > 165 else "gray"
+    if r >= g and r >= b:
+        if g > 140 and b < 90:
+            return "gold"
+        if g > 95 and b < 90 and r < 185:
+            return "brown"
+        if b > 130:
+            return "pink"
+        return "red"
+    if g >= r and g >= b:
+        return "green"
+    return "blue"
+
+
+def inspect_query_image_lightweight(image_bytes: bytes) -> dict[str, Any]:
+    """Zero-ONNX (<5 MB RAM) image inspection + 512px JPEG data URL for Groq Vision."""
+    rgb_image = prepare_clean_rgb_image(image_bytes)
+    preview: Image.Image | None = None
+    try:
+        metrics = _compute_image_metrics(rgb_image)
+        dominant_color = _infer_dominant_color_name(rgb_image)
+        preview = rgb_image.copy()
+        if metrics["is_blurry"] and not metrics["is_blank_or_noise"]:
+            preview = ImageOps.autocontrast(preview, cutoff=1).filter(
+                ImageFilter.UnsharpMask(radius=2.5, percent=190, threshold=2)
+            )
+        preview.thumbnail((512, 512), Image.Resampling.BICUBIC)
+        buf = BytesIO()
+        preview.save(buf, format="JPEG", quality=82)
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        return {
+            **metrics,
+            "was_deblurred": bool(metrics["is_blurry"] and not metrics["is_blank_or_noise"]),
+            "dominant_color": dominant_color,
+            "data_url": f"data:image/jpeg;base64,{b64}",
+        }
+    finally:
+        if preview is not None and preview is not rgb_image:
+            try:
+                preview.close()
+            except Exception:
+                pass
+        try:
+            rgb_image.close()
+        except Exception:
+            pass
 
 
 def warmup_vision_model() -> None:

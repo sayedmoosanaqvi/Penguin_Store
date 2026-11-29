@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 import time
 from threading import Lock
-from typing import Any, Optional
+from typing import Any, Callable, Optional, TypeVar
 
+import httpx
 from supabase import Client, create_client
 
 from app.core.config import settings
@@ -21,7 +23,8 @@ from app.models import Product3DAsset, User
 logger = logging.getLogger(__name__)
 
 _CLIENT_LOCK = Lock()
-_SUPABASE_CLIENT: Optional[Client] = None
+_THREAD_LOCAL = threading.local()
+_T = TypeVar("_T")
 
 _PG_HEALTH_LOCK = Lock()
 _PG_LAST_CHECK: float = 0.0
@@ -125,18 +128,93 @@ def invalidate_supabase_rest_cache() -> None:
         pass
 
 
+def _create_isolated_supabase_client() -> Client:
+    """Create a thread-isolated Supabase client backed by HTTP/1.1 connection pooling.
+
+    Disabling HTTP/2 multiplexing (`http2=False`) and isolating `httpx.Client` per worker
+    thread completely eliminates `httpx.ReadError: [WinError 10035]` under concurrent
+    `asyncio.to_thread` / `run_in_threadpool` bursts on Windows and Linux.
+    """
+    try:
+        from supabase.lib.client_options import SyncClientOptions
+
+        http_client = httpx.Client(
+            http2=False,
+            timeout=httpx.Timeout(25.0, connect=10.0),
+            limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+        )
+        opts = SyncClientOptions(httpx_client=http_client)
+        return create_client(
+            settings.SUPABASE_URL,
+            settings.SUPABASE_SERVICE_KEY,
+            options=opts,
+        )
+    except TypeError:
+        return create_client(
+            settings.SUPABASE_URL,
+            settings.SUPABASE_SERVICE_KEY,
+        )
+
+
+def reset_thread_supabase_client() -> None:
+    """Dispose and reset the current thread's Supabase client after a transient socket error."""
+    old_client = getattr(_THREAD_LOCAL, "supabase_client", None)
+    _THREAD_LOCAL.supabase_client = None
+    if old_client is not None:
+        try:
+            session = getattr(getattr(old_client, "postgrest", None), "session", None)
+            if session is not None and hasattr(session, "close"):
+                session.close()
+        except Exception:
+            pass
+
+
 def get_supabase_client() -> Client:
-    """Returns the Supabase Service Role / Admin client (bypasses anon RLS blocks)."""
-    global _SUPABASE_CLIENT
-    if _SUPABASE_CLIENT is not None:
-        return _SUPABASE_CLIENT
+    """Returns a thread-local Supabase Service Role client (safe across concurrent threads)."""
+    client: Optional[Client] = getattr(_THREAD_LOCAL, "supabase_client", None)
+    if client is not None:
+        return client
     with _CLIENT_LOCK:
-        if _SUPABASE_CLIENT is None:
-            _SUPABASE_CLIENT = create_client(
-                settings.SUPABASE_URL,
-                settings.SUPABASE_SERVICE_KEY,
+        client = getattr(_THREAD_LOCAL, "supabase_client", None)
+        if client is None:
+            client = _create_isolated_supabase_client()
+            _THREAD_LOCAL.supabase_client = client
+        return client
+
+
+def execute_supabase_with_retry(
+    operation: Callable[[Client], _T],
+    *,
+    retries: int = 2,
+    base_delay: float = 0.12,
+) -> _T:
+    """Execute a Supabase operation with automatic thread-client reset on transient socket errors."""
+    last_exc: Optional[BaseException] = None
+    for attempt in range(retries + 1):
+        try:
+            client = get_supabase_client()
+            return operation(client)
+        except (
+            httpx.ReadError,
+            httpx.WriteError,
+            httpx.RemoteProtocolError,
+            httpx.ConnectError,
+            httpx.PoolTimeout,
+            OSError,
+        ) as exc:
+            last_exc = exc
+            reset_thread_supabase_client()
+            if attempt >= retries:
+                raise
+            logger.warning(
+                "Transient Supabase socket error (%s) on attempt %d/%d; retrying...",
+                type(exc).__name__,
+                attempt + 1,
+                retries + 1,
             )
-        return _SUPABASE_CLIENT
+            time.sleep(base_delay * (attempt + 1))
+    assert last_exc is not None
+    raise last_exc
 
 
 def _query_raw_products_from_supabase(client: Client) -> list[dict[str, Any]]:
@@ -144,12 +222,14 @@ def _query_raw_products_from_supabase(client: Client) -> list[dict[str, Any]]:
     global _HAS_IS_ACTIVE_COLUMN
     if _HAS_IS_ACTIVE_COLUMN is not False:
         try:
-            res = (
-                client.table("products")
-                .select(f"{PUBLIC_PRODUCT_SELECT},is_active")
-                .neq("is_active", False)
-                .order("id")
-                .execute()
+            res = execute_supabase_with_retry(
+                lambda c: (
+                    c.table("products")
+                    .select(f"{PUBLIC_PRODUCT_SELECT},is_active")
+                    .neq("is_active", False)
+                    .order("id")
+                    .execute()
+                )
             )
             _HAS_IS_ACTIVE_COLUMN = True
             return [r for r in (res.data or []) if isinstance(r, dict)]
@@ -160,11 +240,8 @@ def _query_raw_products_from_supabase(client: Client) -> list[dict[str, Any]]:
             else:
                 raise
 
-    res = (
-        client.table("products")
-        .select(PUBLIC_PRODUCT_SELECT)
-        .order("id")
-        .execute()
+    res = execute_supabase_with_retry(
+        lambda c: c.table("products").select(PUBLIC_PRODUCT_SELECT).order("id").execute()
     )
     return [r for r in (res.data or []) if isinstance(r, dict)]
 
@@ -220,12 +297,8 @@ def _get_all_3d_assets_cached() -> list[dict[str, Any]]:
         last_err: Exception | None = None
         for attempt in range(3):
             try:
-                client = get_supabase_client()
-                res = (
-                    client.table("product_3d_assets")
-                    .select("*")
-                    .order("id")
-                    .execute()
+                res = execute_supabase_with_retry(
+                    lambda c: c.table("product_3d_assets").select("*").order("id").execute()
                 )
                 _ASSETS_3D_CACHE = [
                     dict(r) for r in (res.data or []) if isinstance(r, dict)

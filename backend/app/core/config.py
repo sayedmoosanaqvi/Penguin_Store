@@ -44,6 +44,16 @@ class Settings:
             os.getenv("ENABLE_PUBLIC_3D_SHOWCASE", "true").strip().lower()
             not in ("false", "0", "no")
         )
+        self.GROQ_API_KEY: str = os.getenv("GROQ_API_KEY", "").strip()
+        self.GROQ_VISION_MODEL: str = (
+            os.getenv("GROQ_VISION_MODEL", "qwen/qwen3.8-27b").strip()
+            or "qwen/qwen3.8-27b"
+        )
+        # Render 512 MB RAM safe: keep heavy local ONNX disabled unless explicitly opted in
+        self.ENABLE_LOCAL_RESNET_ONNX: bool = (
+            os.getenv("ENABLE_LOCAL_RESNET_ONNX", "false").strip().lower()
+            in ("true", "1", "yes", "on")
+        )
 
     @property
     def allowed_origins(self) -> list[str]:
@@ -54,7 +64,7 @@ class Settings:
             if parsed.scheme in ("http", "https") and parsed.netloc:
                 origins.add(f"{parsed.scheme}://{parsed.netloc}")
 
-        # Always permit the GitHub Pages deployment origin safely
+        # Always permit official GitHub Pages & custom domain deployment origins safely
         origins.add("https://penguin-store.github.io")
         origins.add("https://penguinstore.co")
         origins.add("https://www.penguinstore.co")
@@ -66,14 +76,8 @@ class Settings:
                 # Never allow wildcard '*' in CORS origins
                 continue
             parsed = urlsplit(origin)
-            if (
-                parsed.scheme in ("http", "https")
-                and parsed.netloc
-                and not parsed.path
-                and not parsed.query
-                and not parsed.fragment
-            ):
-                origins.add(origin)
+            if parsed.scheme in ("http", "https") and parsed.netloc:
+                origins.add(f"{parsed.scheme}://{parsed.netloc}")
 
         return sorted(origins)
 

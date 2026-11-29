@@ -159,9 +159,10 @@ class _CartScreenState extends State<CartScreen> {
         return;
       }
 
-      // Cash on Delivery (COD) flow: deduct stock & show confirmed receipt
+      // Cash on Delivery (COD) flow: deduct stock, clear local & server cart, show receipt
       context.read<ProductProvider>().ensureProductsLoaded(forceRefresh: true);
-      context.read<CartProvider>().clear();
+      await context.read<CartProvider>().clearLocalAndSync();
+      if (!mounted) return;
       _promoController.clear();
       CustomToast.show(
         context,
@@ -192,6 +193,18 @@ class _CartScreenState extends State<CartScreen> {
     if (_isCheckingOut || items.isEmpty) return;
 
     final auth = context.read<AuthProvider>();
+    await auth.ensureInitialized();
+    if (!mounted) return;
+
+    if (!auth.isAuthenticated) {
+      CustomToast.show(
+        context,
+        'Please sign in to place your order and track delivery.',
+      );
+      context.push('/login');
+      return;
+    }
+
     final shopState = context.read<ShopStateProvider>();
 
     final details = await showDialog<_CheckoutDetails>(

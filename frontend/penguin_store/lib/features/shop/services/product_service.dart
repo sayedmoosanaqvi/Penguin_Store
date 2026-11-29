@@ -120,7 +120,6 @@ class ProductService {
             uri,
             headers: const {
               'Accept': 'application/json',
-              'Cache-Control': 'no-cache',
             },
           )
           .timeout(_requestTimeout);
@@ -422,7 +421,7 @@ class ProductService {
       throw Exception('Admin login is required.');
     }
 
-    final response = await http
+    http.Response response = await http
         .put(
           Uri.parse('$baseUrl/api/v1/products/$productId'),
           headers: headers,
@@ -430,13 +429,25 @@ class ProductService {
         )
         .timeout(_requestTimeout);
 
+    if (response.statusCode == 405 || response.statusCode == 404) {
+      response = await http
+          .patch(
+            Uri.parse('$baseUrl/api/v1/products/$productId'),
+            headers: headers,
+            body: jsonEncode(updates),
+          )
+          .timeout(_requestTimeout);
+    }
+
     if (response.statusCode != 200) {
       throw Exception('Product update failed: ${_errorDetails(response)}');
     }
 
     await clearAllCaches();
     final decoded = jsonDecode(response.body) as Map;
-    return Product.fromJson(Map<String, dynamic>.from(decoded));
+    final updated = Product.fromJson(Map<String, dynamic>.from(decoded));
+    _deletedProductIds.remove(updated.id);
+    return updated;
   }
 
   /// Instant Admin deletion (<15s strict timeout) with multi-layer cache purge.

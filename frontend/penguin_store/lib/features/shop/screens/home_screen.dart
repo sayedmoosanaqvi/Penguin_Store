@@ -172,11 +172,14 @@ class _HomeScreenState extends State<HomeScreen>
     ]);
   }
 
-  Future<void> _startVisualSearch(ImageSource source) async {
+  Future<void> _startVisualSearch(
+    ImageSource source, {
+    Future<PickedSearchImage?>? preTriggeredPick,
+  }) async {
     if (_visualSearchLoading) return;
 
-    final picked =
-        await _visualSearchService.pickImageForSearch(source);
+    final picked = await (preTriggeredPick ??
+        _visualSearchService.pickImageForSearch(source));
     if (picked == null || !mounted) return;
 
     setState(() => _visualSearchLoading = true);
@@ -220,7 +223,7 @@ class _HomeScreenState extends State<HomeScreen>
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        'Extracting visual features...',
+                        'Analyzing your photo...',
                         style: TextStyle(
                           fontSize: 13,
                           fontWeight: FontWeight.w700,
@@ -228,7 +231,7 @@ class _HomeScreenState extends State<HomeScreen>
                       ),
                       SizedBox(height: 2),
                       Text(
-                        'Searching catalog vectors & calibrating confidence',
+                        'Matching Penguin Store catalog via AI Vision & RRF',
                         style: TextStyle(fontSize: 11),
                       ),
                     ],
@@ -264,12 +267,10 @@ class _HomeScreenState extends State<HomeScreen>
         return;
       }
 
-      if (result.isNotInDatabase) {
+      if (result.matches.isEmpty) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text(
-              'Product not found in the Penguin Store database.',
-            ),
+          SnackBar(
+            content: Text(result.message),
           ),
         );
       }
@@ -363,18 +364,35 @@ class _HomeScreenState extends State<HomeScreen>
                 const Divider(height: 1),
                 ListTile(
                   leading: const Icon(Icons.camera_alt_outlined),
-                  title: const Text('Quick Photo Search (Camera)'),
+                  title: const Text('Quick Photo Search (Upload / Camera)'),
+                  subtitle: const Text(
+                    'Select a photo or snap with your device camera',
+                  ),
                   onTap: () {
+                    // Trigger picker synchronously inside the user gesture BEFORE popping
+                    // so Chrome/Edge/Safari Web never drops transient file-dialog activation!
+                    final pickFuture = _visualSearchService.pickImageForSearch(
+                      ImageSource.camera,
+                    );
                     Navigator.pop(sheetContext);
-                    _startVisualSearch(ImageSource.camera);
+                    _startVisualSearch(
+                      ImageSource.camera,
+                      preTriggeredPick: pickFuture,
+                    );
                   },
                 ),
                 ListTile(
                   leading: const Icon(Icons.photo_library_outlined),
-                  title: const Text('Quick Photo Search (Gallery)'),
+                  title: const Text('Choose Photo from Gallery / Files'),
                   onTap: () {
+                    final pickFuture = _visualSearchService.pickImageForSearch(
+                      ImageSource.gallery,
+                    );
                     Navigator.pop(sheetContext);
-                    _startVisualSearch(ImageSource.gallery);
+                    _startVisualSearch(
+                      ImageSource.gallery,
+                      preTriggeredPick: pickFuture,
+                    );
                   },
                 ),
               ],
