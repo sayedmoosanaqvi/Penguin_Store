@@ -2,6 +2,10 @@
 
 A new Flutter project.
 
+## Final Year Project Report
+
+[Penguin Store FYP Report (PDF)](./Penguin_Store_FYP_Report.pdf)
+
 ## Getting Started
 
 This project is a starting point for a Flutter application.
