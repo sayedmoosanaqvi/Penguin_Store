@@ -5,7 +5,7 @@ A new Flutter project.
 ## Final Year Project Report
 
 - [Open the report in your browser](https://cdn.jsdelivr.net/gh/sayedmoosanaqvi/Penguin_Store@main/Penguin_Store_FYP_Report.pdf)
-- [Penguin Store FYP Report (PDF)](./Penguin_Store_FYP_Report.pdf) on GitHub
+
 
 ## Getting Started
 
