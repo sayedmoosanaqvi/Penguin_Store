@@ -267,6 +267,12 @@ def _principal_from_api_key(token: str, db: Any) -> Principal:
     scopes = set(_normalize_scopes(row.get("scopes")))
     if role != "admin":
         scopes.discard(SCOPE_ADMIN_READ)
+    if SCOPE_B2B_WRITE in scopes and role != "admin":
+        from app.core.membership import is_pro_member
+
+        # A lapsed subscription immediately removes the paid scope from existing keys.
+        if not is_pro_member(int(getattr(user, "id", 0) or 0)):
+            scopes.discard(SCOPE_B2B_WRITE)
 
     if row.get("id") is not None:
         touch_key_last_used(int(row["id"]))

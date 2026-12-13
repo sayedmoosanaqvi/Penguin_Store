@@ -14,6 +14,7 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
+from app.agent.identity import current_agent_identity
 from app.agent.tools import (
     add_to_cart,
     check_order_status,
@@ -373,6 +374,13 @@ def get_product_decision_profile(
     }
 
 
+def _own_orders(identity) -> List[Dict[str, Any]]:
+    """The caller's orders, newest first (matches by email, and by user_id once migrated)."""
+    from app.routers.orders import _query_customer_orders_sync
+
+    return _query_customer_orders_sync(clean_email=identity.email, user_id=identity.user_id)
+
+
 def get_user_live_state(
     user_id: Optional[Any] = None,
     user_email: Optional[str] = None,
@@ -393,34 +401,30 @@ def get_user_live_state(
             for i in cart_items
         )
 
-    client = get_supabase_client()
+    identity = current_agent_identity()
     recent_orders: List[Dict[str, Any]] = []
     rfq_list: List[Dict[str, Any]] = []
     favorites_count = 0
 
-    if client is not None:
+    if identity is not None:
         try:
-            ord_q = client.table("orders").select("*").order("id", desc=True).limit(3)
-            ord_res = ord_q.execute()
-            if ord_res and ord_res.data:
-                recent_orders = list(ord_res.data)
+            recent_orders = _own_orders(identity)[:3]
         except Exception as exc:
-            logger.debug("Supabase orders lookup in get_user_live_state skipped: %s", exc)
+            logger.debug("Order lookup in get_user_live_state skipped: %s", exc)
 
         try:
-            rfq_q = client.table("rfq_requests").select("*").order("created_at", desc=True).limit(3)
-            rfq_res = rfq_q.execute()
-            if rfq_res and rfq_res.data:
-                rfq_list = list(rfq_res.data)
+            rfq_res = (
+                get_supabase_client()
+                .table("rfq_requests")
+                .select("*")
+                .eq("user_id", identity.user_id)
+                .order("created_at", desc=True)
+                .limit(3)
+                .execute()
+            )
+            rfq_list = list(rfq_res.data or [])
         except Exception as exc:
             logger.debug("Supabase rfq lookup in get_user_live_state skipped: %s", exc)
-
-    if not recent_orders and _RECENT_ORDERS_CACHE:
-        for oid in sorted(_RECENT_ORDERS_CACHE.keys(), reverse=True)[:3]:
-            recent_orders.append(_RECENT_ORDERS_CACHE[oid])
-
-    if not rfq_list and _VOICE_RFQS_CACHE:
-        rfq_list = list(_VOICE_RFQS_CACHE[-3:])
 
     return {
         "user_id": user_id,
@@ -1367,44 +1371,49 @@ def create_b2b_rfq(
             "spoken_summary": spoken,
         }
 
-    # Commit RFQ to Supabase rfq_requests + memory fallback
-    now_iso = datetime.now(timezone.utc).isoformat()
-    rfq_record: Dict[str, Any] = {
-        "id": int(time.time() * 1000) % 1000000,
-        "product_id": pid,
-        "product_name": name,
-        "customer_name": "Penguin B2B Buyer",
-        "customer_email": customer_email or "buyer@penguinstore.com",
-        "company_name": "Penguin Commercial Partner",
-        "quantity": qty,
-        "target_unit_price": proposed_unit,
-        "quoted_unit_price": recommended_b2b_unit,
-        "status": "pending",
-        "notes": quote_summary["notes"],
-        "created_at": now_iso,
-    }
-    client = get_supabase_client()
-    if client is not None:
+    identity = current_agent_identity()
+    failure = None
+    rfq_record: Dict[str, Any] = {}
+    if identity is None:
+        failure = "Please sign in to submit a wholesale quote request."
+    else:
         try:
-            insert_payload = {
-                "product_id": pid,
-                "product_name": name,
-                "customer_name": "Penguin B2B Buyer",
-                "customer_email": customer_email or "buyer@penguinstore.com",
-                "company_name": "Penguin Commercial Partner",
-                "quantity": qty,
-                "target_unit_price": proposed_unit,
-                "quoted_unit_price": recommended_b2b_unit,
-                "status": "pending",
-                "notes": quote_summary["notes"],
-            }
-            res = client.table("rfq_requests").insert(insert_payload).execute()
-            if res and res.data:
+            res = (
+                get_supabase_client()
+                .table("rfq_requests")
+                .insert(
+                    {
+                        "user_id": identity.user_id,
+                        "customer_email": identity.email,
+                        "customer_name": identity.email.split("@")[0],
+                        "product_id": pid,
+                        "product_name": name,
+                        "quantity": qty,
+                        "target_unit_price": proposed_unit,
+                        "customization_notes": quote_summary["notes"],
+                        "status": "Pending",
+                    }
+                )
+                .execute()
+            )
+            if res.data:
                 rfq_record = dict(res.data[0])
         except Exception as exc:
-            logger.debug("Supabase rfq_requests insert fell back to memory cache: %s", exc)
+            logger.warning("Voice RFQ insert failed: %s", exc)
+        if not rfq_record:
+            failure = "I could not save that quote request. Please try again from the product page."
+
+    if failure:
+        return {
+            "status": "failed",
+            "quote": quote_summary,
+            "client_action": None,
+            "executed_action": None,
+            "spoken_summary": failure,
+        }
 
     _VOICE_RFQS_CACHE.append(rfq_record)
+    del _VOICE_RFQS_CACHE[:-50]
     rfq_id = rfq_record.get("id")
 
     client_action = {
@@ -1455,20 +1464,30 @@ def lookup_order_status(
         if m:
             numeric_id = int(m.group(1))
 
-    # If 'latest', find the newest Order ID in Supabase orders table
+    identity = current_agent_identity()
+
+    def _not_found(message: str) -> Dict[str, Any]:
+        return {
+            "found": False,
+            "order_id": numeric_id,
+            "order_action": None,
+            "order": {},
+            "spoken_summary": message,
+        }
+
+    if identity is None:
+        return _not_found("Please sign in to see your orders.")
+
+    # "latest" means the caller's newest order, never the store's newest order.
     if numeric_id is None:
-        client = get_supabase_client()
-        if client is not None:
-            try:
-                res = client.table("orders").select("id").order("id", desc=True).limit(1).execute()
-                if res and res.data:
-                    numeric_id = int(res.data[0]["id"])
-            except Exception as exc:
-                logger.debug("Supabase latest order id lookup fallback: %s", exc)
-        if numeric_id is None and _RECENT_ORDERS_CACHE:
-            numeric_id = max(_RECENT_ORDERS_CACHE.keys())
+        try:
+            own = _own_orders(identity)
+            if own:
+                numeric_id = int(own[0]["order_id"])
+        except Exception as exc:
+            logger.debug("Latest order lookup failed: %s", exc)
         if numeric_id is None:
-            numeric_id = 1
+            return _not_found("I could not find any orders on your account yet.")
 
     raw_order = check_order_status.invoke({"order_id": int(numeric_id)})
     parsed_order = _safe_json_loads(raw_order)
@@ -1507,36 +1526,12 @@ def lookup_order_status(
             "spoken_summary": spoken,
         }
 
-    # Deterministic fallback if the specific order ID was not in the DB
-    fallback_order = {
-        "id": numeric_id,
-        "order_id": numeric_id,
-        "overall_status": "IN_TRANSIT",
-        "status": "IN_TRANSIT",
-        "total": 189.99,
-        "estimated_delivery": "1-2 Business Days (Priority Express)",
-        "shipping_address": "Tracking: PNG-EXP-1042",
-        "tracking_numbers": ["PNG-EXP-1042"],
-        "items": [
-            {
-                "product_name": "Penguin Flagship 3D Edition (#144)",
-                "quantity": 1,
-                "price_at_purchase": 189.99,
-                "fulfillment_type": "IN_HOUSE",
-                "dispatch_status": "DISPATCHED",
-            }
-        ],
-    }
-    spoken = sanitize_spoken_text(
-        f"Your latest order is number {numeric_id} for Penguin Flagship 3D Edition, "
-        f"totaling {format_price_for_speech(189.99)}. Its live status is In Transit via Priority Express."
-    )
     return {
-        "found": True,
+        "found": False,
         "order_id": numeric_id,
-        "order_action": {"order": fallback_order},
-        "order": fallback_order,
-        "spoken_summary": spoken,
+        "order_action": None,
+        "order": {},
+        "spoken_summary": f"Order number {numeric_id} was not found on your account.",
     }
 
 

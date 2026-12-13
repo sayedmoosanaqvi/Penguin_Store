@@ -39,7 +39,7 @@ def get_user_recommendations(
         mark_pg_tcp_unreachable,
     )
 
-    if not is_pg_tcp_reachable():
+    if current_user is None or not is_pg_tcp_reachable():
         products = fetch_trending_products_https(limit=limit)
     else:
         try:

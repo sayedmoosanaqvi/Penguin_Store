@@ -270,11 +270,11 @@ def verify_admin_or_agent(
     if credentials is not None and credentials.scheme.lower() == "bearer":
         payload = decode_access_token(credentials.credentials)
         user = _lookup_active_user(db, payload["sub"])
-        if user is not None and resolve_user_role(user) in ("admin", "supplier"):
+        if user is not None and resolve_user_role(user) == "admin":
             return f"{resolve_user_role(user)}:{user.email}"
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Administrator or supplier access required.",
+            detail="Administrator access required.",
         )
 
     raise HTTPException(

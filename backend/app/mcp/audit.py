@@ -144,7 +144,8 @@ def summarize(include_recent: bool = False, recent_limit: int = 40) -> dict[str,
         "avg_latency_ms": summary["avg_latency_ms"],
         "active_keys_count": len(set(r["key_id"] for r in rows if r.get("key_id"))),
     }
-    summary["recent_invocations"] = rows[:recent_limit]
+    recent = [{k: v for k, v in r.items() if k not in ("user_id", "key_id")} for r in rows[:recent_limit]]
+    summary["recent_invocations"] = recent
     if include_recent:
-        summary["recent"] = rows[:recent_limit]
+        summary["recent"] = recent
     return summary

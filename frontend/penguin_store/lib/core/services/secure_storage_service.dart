@@ -6,6 +6,16 @@ import 'package:shared_preferences/shared_preferences.dart';
 /// (Android), libsecret/DPAPI (Desktop), and Web Crypto API on Flutter Web.
 /// Automatically migrates any legacy plain-text `jwt_token` from SharedPreferences.
 class SecureStorageService {
+  /// JSON request headers, carrying the JWT when a user is signed in.
+  static Future<Map<String, String>> jsonHeaders() async {
+    final token = (await getToken())?.trim();
+    return {
+      'Content-Type': 'application/json',
+      'Accept': 'application/json',
+      if (token != null && token.isNotEmpty) 'Authorization': 'Bearer $token',
+    };
+  }
+
   SecureStorageService._();
 
   static const String _tokenKey = 'jwt_token';

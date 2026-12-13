@@ -18,7 +18,7 @@ from app.core.concurrency import BoundedLRUDict
 
 _STRIPE_IDEMPOTENCY_CACHE: BoundedLRUDict[dict] = BoundedLRUDict(max_size=512, ttl_seconds=86400)
 from typing import Any, List, Optional
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy.orm import Session
 
 from app.database import SessionLocal, get_db
@@ -71,7 +71,8 @@ class PaymentRequest(BaseModel):
     country: Optional[str] = "Pakistan"
     postal_code: Optional[str] = None
     promo_code: Optional[str] = None
-    items: Optional[List[dict[str, Any]]] = None
+    items: Optional[List[dict[str, Any]]] = Field(default=None, max_length=50)
+    receipt_token: Optional[str] = Field(default=None, max_length=128)
 
 
 class VerifySessionBody(BaseModel):
@@ -103,6 +104,16 @@ def require_stripe():
         )
 
 
+_OWNED_FRONTEND_HOSTS = frozenset(
+    {
+        "penguinstore.co",
+        "www.penguinstore.co",
+        "sayedmoosanaqvi.github.io",
+        "penguin-store.github.io",
+    }
+)
+
+
 def resolve_frontend_url(origin: str | None) -> str:
     """
     Resolve the safe frontend return base URL for Stripe Checkout redirects.
@@ -124,12 +135,11 @@ def resolve_frontend_url(origin: str | None) -> str:
     if parsed.hostname in {"localhost", "127.0.0.1", "::1"}:
         return cleaned
 
-    # Allow github.io (including /Penguin_Store base-href path), penguinstore.co, or configured FRONTEND_URL host
+    # Only hosts we control: a wildcard *.github.io would leak receipt tokens via success_url
     configured = urlparse(FRONTEND_URL)
     is_allowed_domain = (
         parsed.hostname == configured.hostname
-        or (parsed.hostname and parsed.hostname.endswith(".github.io"))
-        or parsed.hostname in {"penguinstore.co", "www.penguinstore.co"}
+        or parsed.hostname in _OWNED_FRONTEND_HOSTS
     )
     if is_allowed_domain:
         if parsed.path and parsed.path not in ("", "/"):
@@ -399,9 +409,21 @@ def create_checkout_session(
 ):
     require_stripe()
 
+    from app.routers.orders import _request_fingerprint
+
     clean_idem = (idempotency_key or "").strip()
-    if clean_idem:
-        cached_resp = _STRIPE_IDEMPOTENCY_CACHE.get(f"stripe_session:{clean_idem}")
+    idem_cache_key = (
+        "stripe_session:"
+        + _request_fingerprint(
+            clean_idem,
+            current_user.id if current_user is not None else None,
+            data.model_dump(),
+        )
+        if clean_idem
+        else ""
+    )
+    if idem_cache_key:
+        cached_resp = _STRIPE_IDEMPOTENCY_CACHE.get(idem_cache_key)
         if cached_resp is not None:
             return cached_resp
 
@@ -412,6 +434,7 @@ def create_checkout_session(
         CheckoutRequest,
         _execute_checkout_sync,
         attach_stripe_session_to_order_sync,
+        caller_owns_order,
         generate_order_receipt_token,
         get_order_record,
     )
@@ -430,7 +453,10 @@ def create_checkout_session(
         )
         if "@" not in clean_email:
             raise HTTPException(status_code=422, detail="Enter a valid customer email address.")
-        parsed_items = [CartItem(**it) for it in data.items]
+        try:
+            parsed_items = [CartItem(**it) for it in data.items]
+        except (ValidationError, TypeError):
+            raise HTTPException(status_code=422, detail="Invalid cart items.")
         pre_req = CheckoutRequest(
             customer_name=(data.customer_name or "Valued Customer").strip(),
             customer_email=clean_email,
@@ -457,6 +483,13 @@ def create_checkout_session(
             status_code=404,
             detail=f"Order #{resolved_order_id} not found.",
         )
+
+    # Paying by bare order_id requires proof of ownership: the response carries a receipt token.
+    if data.order_id is not None:
+        if not caller_owns_order(order_record, current_user, data.receipt_token):
+            raise HTTPException(status_code=403, detail="You are not authorized to pay for this order.")
+        if str(order_record.get("payment_status") or "").lower() in ("paid", "cod_confirmed"):
+            raise HTTPException(status_code=409, detail="This order is already confirmed.")
 
     total_usd = float(order_record.get("total_amount") or 0.0)
     amount_cents = int(round(total_usd * 100))
@@ -548,8 +581,8 @@ def create_checkout_session(
             "order_id": resolved_order_id,
             "receipt_token": receipt_token,
         }
-        if clean_idem:
-            _STRIPE_IDEMPOTENCY_CACHE.set(f"stripe_session:{clean_idem}", resp_payload)
+        if idem_cache_key:
+            _STRIPE_IDEMPOTENCY_CACHE.set(idem_cache_key, resp_payload)
         return resp_payload
 
     except stripe.error.StripeError as exc:
@@ -558,6 +591,19 @@ def create_checkout_session(
             status_code=502,
             detail="Unable to create Stripe Checkout Session.",
         )
+
+
+@router.get("/api/premium-subscriptions/plan")
+def get_premium_plan():
+    """Public plan facts. The price comes from Stripe, never from the client or a constant."""
+    from app.services.revenue_service import _monthly_subscription_price
+
+    configured = bool(stripe.api_key and STRIPE_PREMIUM_PRICE_ID)
+    return {
+        "billing_configured": configured,
+        "monthly_price": _monthly_subscription_price() if configured else None,
+        "currency": "USD",
+    }
 
 
 # New recurring Premium checkout
@@ -777,9 +823,25 @@ async def verify_stripe_checkout_session_query_or_body(
 
 @router.post("/api/v1/stripe/cancel-order/{order_id}")
 @router.post("/api/stripe/cancel-order/{order_id}")
-async def cancel_stripe_pending_order(order_id: int):
+async def cancel_stripe_pending_order(
+    order_id: int,
+    receipt_token: Optional[str] = None,
+    current_user: Optional[User] = Depends(get_optional_current_user),
+):
     """Mark an unpaid `pending_payment` Stripe draft as `cancelled` while keeping cart intact."""
-    from app.routers.orders import cancel_pending_stripe_order_sync
+    from app.routers.orders import (
+        cancel_pending_stripe_order_sync,
+        caller_owns_order,
+        get_order_record,
+    )
+
+    if current_user is None and not receipt_token:
+        raise HTTPException(status_code=401, detail="Authentication or receipt token required.")
+    record = await run_in_threadpool(get_order_record, int(order_id))
+    if record is None:
+        raise HTTPException(status_code=404, detail=f"Order #{order_id} not found.")
+    if not caller_owns_order(record, current_user, receipt_token):
+        raise HTTPException(status_code=403, detail="You are not authorized to cancel this order.")
 
     updated = await run_in_threadpool(cancel_pending_stripe_order_sync, int(order_id))
     if updated is None:

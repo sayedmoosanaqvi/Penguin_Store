@@ -133,11 +133,25 @@ class StripePaymentService {
 
   /// Creates a Stripe Checkout Session for [orderId] and redirects the browser
   /// (or opens the external browser on mobile) to Stripe's hosted payment page.
+  static String _receiptKey(int orderId) => 'order_receipt_token_$orderId';
+
+  /// Kept per order so a signed-out buyer can still cancel or retry their own payment.
+  static Future<String?> _rememberedReceipt(int orderId) async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getString(_receiptKey(orderId));
+  }
+
   static Future<void> startCheckout({
     required int orderId,
     String currency = 'usd',
     String? idempotencyKey,
+    String? receiptToken,
   }) async {
+    final prefs = await SharedPreferences.getInstance();
+    if (receiptToken != null && receiptToken.isNotEmpty) {
+      await prefs.setString(_receiptKey(orderId), receiptToken);
+    }
+    final ownershipToken = await _rememberedReceipt(orderId);
     final idem = (idempotencyKey != null && idempotencyKey.trim().isNotEmpty)
         ? idempotencyKey.trim()
         : 'order-session-$orderId-${DateTime.now().millisecondsSinceEpoch ~/ 5000}';
@@ -155,6 +169,7 @@ class StripePaymentService {
           body: jsonEncode({
             'order_id': orderId,
             'currency': currency,
+            'receipt_token': ?ownershipToken,
             'frontend_origin': _resolveFrontendOrigin(),
           }),
         )
@@ -177,12 +192,12 @@ class StripePaymentService {
     }
 
     final sessionId = (data['session_id'] ?? '').toString().trim();
-    final receiptToken = (data['receipt_token'] ?? '').toString().trim();
+    final sessionReceipt = (data['receipt_token'] ?? '').toString().trim();
     if (sessionId.isNotEmpty) {
       await _savePendingSessionPrefs(
         sessionId: sessionId,
         orderId: orderId,
-        receiptToken: receiptToken,
+        receiptToken: sessionReceipt,
       );
     }
 
@@ -260,9 +275,12 @@ class StripePaymentService {
     if (orderId <= 0) return;
     try {
       final token = (await SecureStorageService.getToken())?.trim();
+      final receipt = await _rememberedReceipt(orderId);
       await http
           .post(
-            Uri.parse('$_baseUrl/api/v1/stripe/cancel-order/$orderId'),
+            Uri.parse('$_baseUrl/api/v1/stripe/cancel-order/$orderId').replace(
+              queryParameters: receipt == null ? null : {'receipt_token': receipt},
+            ),
             headers: {
               'Accept': 'application/json',
               if (token != null && token.isNotEmpty)

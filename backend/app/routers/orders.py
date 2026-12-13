@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import logging
+import re
 from datetime import datetime, timezone
 from threading import Lock
 from typing import Any, List, Optional
@@ -17,7 +18,9 @@ from starlette.concurrency import run_in_threadpool
 from app.adapters.supplier_adapter import DummyJSONAdapter
 from app.core.concurrency import BoundedLRUDict, KeyedLockPool, SingleFlightAsyncCache
 from app.core.config import settings
+from app.core.membership import is_pro_member
 from app.core.supabase_rest import (
+    escape_like,
     execute_supabase_with_retry,
     fetch_live_product_row_https,
     fetch_product_by_id_https,
@@ -25,12 +28,13 @@ from app.core.supabase_rest import (
     invalidate_supabase_rest_cache,
     is_pg_tcp_reachable,
     is_product_active_row,
+    same_email,
 )
 from app.database import SessionLocal, engine
 from app.email_utils import send_order_confirmation
 from app.models import Notification, Order, OrderItem, Product, User
 from app.push_utils import send_push_notification
-from app.security import get_current_user, get_optional_current_user, resolve_user_role
+from app.security import get_current_user, get_optional_current_user, require_role, resolve_user_role
 
 logger = logging.getLogger(__name__)
 
@@ -97,7 +101,10 @@ def _compute_variant_delta(category: str, selected_variant: Optional[str]) -> fl
     return 0.0
 
 
-def _compute_addons_unit_delta(selected_addons: Optional[List[str]]) -> float:
+def _compute_addons_unit_delta(
+    selected_addons: Optional[List[str]],
+    waived: tuple[str, ...] = (),
+) -> float:
     if not selected_addons:
         return 0.0
     matched_ids: set[str] = set()
@@ -107,7 +114,7 @@ def _compute_addons_unit_delta(selected_addons: Optional[List[str]]) -> float:
             continue
         norm = str(raw).strip().lower()
         for addon_id, needles, fee in _ADDON_FEES:
-            if addon_id not in matched_ids and any(n in norm for n in needles):
+            if addon_id not in matched_ids and addon_id not in waived and any(n in norm for n in needles):
                 matched_ids.add(addon_id)
                 total += fee
     return round(total, 2)
@@ -126,6 +133,7 @@ def compute_authoritative_unit_price(
     quantity: int,
     selected_variant: Optional[str] = None,
     selected_addons: Optional[List[str]] = None,
+    waived_addons: tuple[str, ...] = (),
 ) -> float:
     """Compute exact unit price from live DB product record + variant + B2B MOQ tier + add-ons."""
     base_price = max(0.0, float(product_row.get("price") or 0.0))
@@ -135,7 +143,7 @@ def compute_authoritative_unit_price(
     )
     moq_pct = _compute_moq_discount_percent(int(quantity))
     discounted_base = (base_price + variant_delta) * (1.0 - moq_pct / 100.0)
-    addons_delta = _compute_addons_unit_delta(selected_addons)
+    addons_delta = _compute_addons_unit_delta(selected_addons, waived_addons)
     return round(discounted_base + addons_delta, 2)
 
 
@@ -165,6 +173,7 @@ def calculate_server_order_pricing(
     items: List["CartItem"],
     promo_code: Optional[str] = None,
     product_lookup=None,
+    waived_addons: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """
     Recalculate all unit prices, B2B MOQ discounts, add-ons, promo discounts,
@@ -196,6 +205,7 @@ def calculate_server_order_pricing(
             quantity=cart_item.quantity,
             selected_variant=cart_item.selected_variant,
             selected_addons=cart_item.selected_addons,
+            waived_addons=waived_addons,
         )
         line_total = round(unit_price * cart_item.quantity, 2)
         subtotal = round(subtotal + line_total, 2)
@@ -353,12 +363,30 @@ def get_db():
         db.close()
 
 
+def _request_fingerprint(*parts: Any) -> str:
+    """Bind an Idempotency-Key to its caller and cart so a reused key cannot replay
+    another customer's order (and receipt token)."""
+    blob = json.dumps(parts, sort_keys=True, default=str)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def _checkout_cache_key(payload: "CheckoutRequest", clean_email: str, idem: str, user_id: Optional[int]) -> str:
+    return _request_fingerprint(
+        idem,
+        clean_email,
+        user_id,
+        (payload.payment_method or "COD").strip().upper(),
+        [item.model_dump() for item in payload.items],
+        payload.promo_code,
+    )
+
+
 class CartItem(BaseModel):
     product_id: int = Field(..., gt=0)
     quantity: int = Field(..., ge=1, le=1000)
     unit_price: Optional[float] = Field(default=None, gt=0, le=1_000_000)
     selected_variant: Optional[str] = Field(default=None, max_length=120)
-    selected_addons: Optional[List[str]] = Field(default=None)
+    selected_addons: Optional[List[str]] = Field(default=None, max_length=10)
     pricing_mode: Optional[str] = Field(default="B2C", max_length=32)
 
 
@@ -375,7 +403,7 @@ class CheckoutRequest(BaseModel):
     tax_amount: Optional[float] = Field(default=0.0, ge=0.0)
     currency_code: Optional[str] = Field(default="USD", max_length=12)
     payment_method: Optional[str] = Field(default="COD", max_length=32)
-    items: List[CartItem]
+    items: List[CartItem] = Field(..., max_length=50)
 
 
 _UNPAID_DRAFT_STATUSES = {
@@ -390,84 +418,62 @@ _UNPAID_DRAFT_STATUSES = {
 }
 
 
-def resolve_user_id_by_email_sync(email: Optional[str]) -> Optional[int]:
-    clean = (email or "").strip().lower()
-    if not clean or "@" not in clean:
-        return None
-    try:
-        res = execute_supabase_with_retry(
-            lambda c: c.table("users").select("id").ilike("email", clean).limit(1).execute()
-        )
-        rows = res.data or []
-        if rows and rows[0].get("id") is not None:
-            return int(rows[0]["id"])
-    except Exception:
-        pass
-    return None
-
-
 def clear_user_cart_everywhere_sync(
     user_id: Optional[int] = None,
     user_email: Optional[str] = None,
 ) -> int:
-    """Clear all rows from Supabase `cart_items` for the buyer (by user_id and/or email)."""
-    target_uids: set[int] = set()
-    if user_id is not None and int(user_id) > 0:
-        target_uids.add(int(user_id))
-    resolved_uid = resolve_user_id_by_email_sync(user_email)
-    if resolved_uid is not None and resolved_uid > 0:
-        target_uids.add(resolved_uid)
+    """Clear the authenticated owner's `cart_items`.
 
-    cleared = 0
-    for uid in target_uids:
+    Only a server-derived `user_id` is honoured. An email typed into a checkout form is
+    never used to pick a cart, otherwise a guest could empty another customer's cart.
+    """
+    if user_id is None or int(user_id) <= 0:
+        return 0
+    uid = int(user_id)
+    try:
+        res = execute_supabase_with_retry(
+            lambda c: c.table("cart_items").delete().eq("user_id", uid).execute()
+        )
+        return len(res.data or [])
+    except Exception as exc:
+        logger.warning("Failed to clear Supabase cart_items for user_id=%s: %s", uid, exc)
+        return 0
+
+
+_UNKNOWN_COLUMN = re.compile(r"Could not find the '([A-Za-z0-9_]+)' column")
+
+
+def write_dropping_unknown_columns(write, rows: list[dict[str, Any]]) -> Any:
+    """Run a PostgREST write, removing only the columns this database does not have yet.
+
+    A partially applied migration must not cost us the columns that do exist, such as
+    add-ons and the B2B pricing mode that revenue reporting is built on.
+    """
+    pending = [dict(r) for r in rows]
+    for _ in range(16):
         try:
-            res = execute_supabase_with_retry(
-                lambda c, u=uid: c.table("cart_items").delete().eq("user_id", u).execute()
-            )
-            cleared += len(res.data or [])
+            return execute_supabase_with_retry(lambda c, p=pending: write(c, p))
         except Exception as exc:
-            logger.warning("Failed to clear Supabase cart_items for user_id=%s: %s", uid, exc)
-    return cleared
+            match = _UNKNOWN_COLUMN.search(str(exc))
+            if not match or not any(match.group(1) in r for r in pending):
+                raise
+            column = match.group(1)
+            pending = [{k: v for k, v in r.items() if k != column} for r in pending]
+            if not any(pending):
+                raise
+    raise RuntimeError("Too many unknown columns; apply supabase_migrations.sql.")
 
 
 def _safe_update_order_row_sync(order_id: int, updates: dict[str, Any]) -> None:
     """Update `orders` row in Supabase, gracefully stripping columns not yet migrated."""
     oid = int(order_id)
-    candidate_sets = [
-        updates,
-        {
-            k: v
-            for k, v in updates.items()
-            if k
-            in {
-                "status",
-                "payment_status",
-                "payment_method",
-                "stripe_session_id",
-                "stripe_payment_intent_id",
-                "paid_at",
-                "fulfilled_at",
-                "email_sent",
-                "stock_deducted",
-            }
-        },
-        {
-            k: v
-            for k, v in updates.items()
-            if k in {"payment_status", "stripe_session_id", "email_sent", "fulfilled_at"}
-        },
-        {k: v for k, v in updates.items() if k in {"payment_status", "stripe_session_id"}},
-    ]
-    for payload in candidate_sets:
-        if not payload:
-            continue
-        try:
-            execute_supabase_with_retry(
-                lambda c, p=payload: c.table("orders").update(p).eq("id", oid).execute()
-            )
-            return
-        except Exception:
-            continue
+    try:
+        write_dropping_unknown_columns(
+            lambda c, p: c.table("orders").update(p[0]).eq("id", oid).execute(),
+            [updates],
+        )
+    except Exception as exc:
+        logger.warning("Order #%s update failed: %s", oid, exc)
 
 
 def _normalize_order_status_label(row: dict[str, Any]) -> str:
@@ -734,6 +740,7 @@ def _fulfill_paid_order_core_sync(
     order_id: int,
     session_id: str,
     payment_intent_id: Optional[str] = None,
+    buyer_user_id: Optional[int] = None,
 ) -> tuple[Optional[dict[str, Any]], bool, bool]:
     """Thread-safe atomic core of `fulfill_stripe_session`.
 
@@ -761,10 +768,7 @@ def _fulfill_paid_order_core_sync(
             if clean_sid:
                 _FULFILLED_SESSION_IDS.set(clean_sid, True)
             # Idempotent guarantee: ensure Supabase cart_items is empty even on replay!
-            clear_user_cart_everywhere_sync(
-                user_id=rec.get("user_id"),
-                user_email=rec.get("customer_email"),
-            )
+            clear_user_cart_everywhere_sync(user_id=rec.get("user_id") or buyer_user_id)
             return rec, True, True
 
         _FULFILLED_ORDER_IDS.set(oid, True)
@@ -784,10 +788,7 @@ def _fulfill_paid_order_core_sync(
         invalidate_supabase_rest_cache()
 
     # 2. Clear buyer's server-synced Supabase `cart_items`!
-    clear_user_cart_everywhere_sync(
-        user_id=rec.get("user_id"),
-        user_email=rec.get("customer_email"),
-    )
+    clear_user_cart_everywhere_sync(user_id=rec.get("user_id") or buyer_user_id)
 
     # 3. Mark order `Confirmed` + `paid` in memory and Supabase
     with _MEM_ORDERS_LOCK:
@@ -885,21 +886,24 @@ async def fulfill_stripe_session(
         except Exception:
             metadata = {}
 
-    resolved_oid = order_id
-    if resolved_oid is None:
-        for meta_key in ("order_id", "internal_order_id"):
-            if metadata.get(meta_key):
-                try:
-                    resolved_oid = int(metadata[meta_key])
-                    break
-                except (TypeError, ValueError):
-                    pass
+    resolved_oid: Optional[int] = None
+    for meta_key in ("order_id", "internal_order_id"):
+        if metadata.get(meta_key):
+            try:
+                resolved_oid = int(metadata[meta_key])
+                break
+            except (TypeError, ValueError):
+                pass
     if resolved_oid is None:
         client_ref = _field(session_obj, "client_reference_id")
         if client_ref and str(client_ref).isdigit():
             resolved_oid = int(client_ref)
     if resolved_oid is None and clean_sid:
         resolved_oid = await run_in_threadpool(find_order_id_by_stripe_session_sync, clean_sid)
+
+    # A caller-supplied order_id may only confirm the session's own order, never redirect it.
+    if order_id is not None and resolved_oid is not None and int(order_id) != resolved_oid:
+        raise HTTPException(status_code=400, detail="Checkout session does not match this order.")
 
     if not is_paid:
         existing_rec = (
@@ -938,11 +942,21 @@ async def fulfill_stripe_session(
             "order": None,
         }
 
+    charged_cents = _field(session_obj, "amount_total")
+    if isinstance(charged_cents, int) and pay_status == "paid":
+        owed = await run_in_threadpool(get_order_record, resolved_oid)
+        owed_cents = int(round(float((owed or {}).get("total_amount") or 0.0) * 100))
+        if owed_cents and charged_cents + 1 < owed_cents:
+            logger.error("Stripe session %s paid less than order #%s total.", clean_sid, resolved_oid)
+            raise HTTPException(status_code=400, detail="Payment amount does not cover this order.")
+
+    meta_uid = str(metadata.get("user_id") or "")
     record, already_fulfilled, skip_email = await asyncio.to_thread(
         _fulfill_paid_order_core_sync,
         order_id=resolved_oid,
         session_id=clean_sid,
         payment_intent_id=payment_intent_id,
+        buyer_user_id=int(meta_uid) if meta_uid.isdigit() else None,
     )
 
     if record is not None:
@@ -1022,13 +1036,15 @@ def reconcile_recent_pending_stripe_orders_sync(
         try:
             res = execute_supabase_with_retry(
                 lambda c: c.table("orders")
-                .select("id,payment_status,stripe_session_id")
-                .ilike("customer_email", clean_email)
+                .select("id,customer_email,payment_status,stripe_session_id")
+                .ilike("customer_email", escape_like(clean_email))
                 .order("id", desc=True)
                 .limit(10)
                 .execute()
             )
             for row in res.data or []:
+                if not same_email(row.get("customer_email"), clean_email):
+                    continue
                 oid = int(row.get("id") or 0)
                 sid = str(row.get("stripe_session_id") or "").strip()
                 pay_st = str(row.get("payment_status") or "").strip().lower()
@@ -1053,6 +1069,7 @@ def reconcile_recent_pending_stripe_orders_sync(
                     order_id=oid,
                     session_id=sid,
                     payment_intent_id=pi_id,
+                    buyer_user_id=user_id,
                 )
                 if rec is not None:
                     reconciled_count += 1
@@ -1092,20 +1109,24 @@ def _execute_checkout_sync(
     global _MEM_ORDER_SEQ
 
     clean_idem = (idempotency_key or "").strip()[:128] or None
-    if clean_idem:
-        cached = _ORDER_IDEMPOTENCY_CACHE.get(clean_idem)
+    cache_key = (
+        _checkout_cache_key(payload, clean_email, clean_idem, user_id) if clean_idem else None
+    )
+    if cache_key:
+        cached = _ORDER_IDEMPOTENCY_CACHE.get(cache_key)
         if cached is not None:
             return dict(cached), True, int(cached["order_id"])
 
-    resolved_user_id = (
-        int(user_id)
-        if (user_id is not None and int(user_id) > 0)
-        else resolve_user_id_by_email_sync(clean_email)
-    )
+    # Guest orders are never linked to an account from a typed email address.
+    resolved_user_id = int(user_id) if (user_id is not None and int(user_id) > 0) else None
 
+    wants_express = any(
+        "express" in str(addon).lower() for item in payload.items for addon in (item.selected_addons or [])
+    )
     pricing = calculate_server_order_pricing(
         payload.items,
         promo_code=payload.promo_code,
+        waived_addons=("express_handling",) if wants_express and is_pro_member(resolved_user_id) else (),
     )
     subtotal_amount: float = pricing["subtotal"]
     discount: float = pricing["discount"]
@@ -1216,69 +1237,24 @@ def _execute_checkout_sync(
     extended_order_payload = {k: v for k, v in extended_order_payload.items() if v is not None}
 
     created_order_id: int | None = None
-    for candidate_order_payload in (
-        extended_order_payload,
-        {
-            **base_order_payload,
-            "payment_status": initial_pay_status,
-            "subtotal_amount": round(subtotal_amount, 2),
-            "discount_amount": discount,
-            "tax_amount": tax,
-            "promo_code": applied_promo_code,
-            "email_sent": not is_stripe_pending,
-        },
-        base_order_payload,
-    ):
-        try:
-            order_res = execute_supabase_with_retry(
-                lambda c, p=candidate_order_payload: c.table("orders").insert(p).execute()
-            )
-            rows = order_res.data or []
-            if rows:
-                created_order_id = int(rows[0]["id"])
-                break
-        except Exception as exc:
-            logger.debug("Order insert schema fallback attempt: %s", exc)
-            continue
+    try:
+        order_res = write_dropping_unknown_columns(
+            lambda c, p: c.table("orders").insert(p[0]).execute(),
+            [extended_order_payload],
+        )
+        if order_res.data:
+            created_order_id = int(order_res.data[0]["id"])
+    except Exception as exc:
+        logger.error("Order insert failed: %s", exc)
 
     if created_order_id is not None and prepared_items:
-        rich_items = [
-            {
-                "order_id": created_order_id,
-                "product_id": p_item["product_id"],
-                "product_name": p_item["product_name"],
-                "image_url": p_item["image_url"],
-                "quantity": p_item["quantity"],
-                "unit_price": p_item["unit_price"],
-                "selected_variant": p_item["selected_variant"],
-                "selected_addons": p_item["selected_addons"],
-                "pricing_mode": p_item["pricing_mode"],
-                "fulfillment_type": p_item["fulfillment_type"],
-                "dispatch_status": p_item["dispatch_status"],
-                "tracking_number": p_item["tracking_number"],
-            }
-            for p_item in prepared_items
-        ]
-        minimal_items = [
-            {
-                "order_id": created_order_id,
-                "product_id": p_item["product_id"],
-                "quantity": p_item["quantity"],
-                "unit_price": p_item["unit_price"],
-                "fulfillment_type": p_item["fulfillment_type"],
-                "dispatch_status": p_item["dispatch_status"],
-                "tracking_number": p_item["tracking_number"],
-            }
-            for p_item in prepared_items
-        ]
-        for candidate_items in (rich_items, minimal_items):
-            try:
-                execute_supabase_with_retry(
-                    lambda c, b=candidate_items: c.table("order_items").insert(b).execute()
-                )
-                break
-            except Exception:
-                continue
+        try:
+            write_dropping_unknown_columns(
+                lambda c, p: c.table("order_items").insert(p).execute(),
+                [{"order_id": created_order_id, **p_item} for p_item in prepared_items],
+            )
+        except Exception as exc:
+            logger.error("Line items for order #%s were not saved: %s", created_order_id, exc)
 
     order_mem_record = {
         "id": created_order_id or 0,
@@ -1341,8 +1317,8 @@ def _execute_checkout_sync(
         "fulfillment_routing": fulfillment_summary,
         "order": dict(order_mem_record),
     }
-    if clean_idem:
-        _ORDER_IDEMPOTENCY_CACHE.set(clean_idem, dict(response_body))
+    if cache_key:
+        _ORDER_IDEMPOTENCY_CACHE.set(cache_key, dict(response_body))
     return response_body, False, created_order_id
 
 
@@ -1368,13 +1344,14 @@ async def process_checkout(
     auth_uid = current_user.id if current_user is not None else None
     clean_idem = (idempotency_key or "").strip()[:128] or None
     if clean_idem:
-        cached = _ORDER_IDEMPOTENCY_CACHE.get(clean_idem)
+        cache_key = _checkout_cache_key(payload, clean_email, clean_idem, auth_uid)
+        cached = _ORDER_IDEMPOTENCY_CACHE.get(cache_key)
         if cached is not None:
             resp = dict(cached)
             resp["idempotent_replay"] = True
             return resp
         response_body, was_replay, created_order_id = await _ORDER_IDEMPOTENCY_FLIGHT.get_or_load_sync(
-            f"idem:{clean_idem}",
+            f"idem:{cache_key}",
             lambda: _execute_checkout_sync(payload, clean_email, clean_idem, auth_uid),
             ttl=86400.0,
         )
@@ -1432,13 +1409,13 @@ def _query_customer_orders_sync(
             email_res = execute_supabase_with_retry(
                 lambda c: c.table("orders")
                 .select("*")
-                .ilike("customer_email", clean_email)
+                .ilike("customer_email", escape_like(clean_email))
                 .order("id", desc=True)
                 .limit(50)
                 .execute()
             )
             for r in email_res.data or []:
-                if isinstance(r, dict) and r.get("id"):
+                if isinstance(r, dict) and r.get("id") and same_email(r.get("customer_email"), clean_email):
                     db_rows_by_id[int(r["id"])] = r
 
         if user_id is not None and int(user_id) > 0:
@@ -1602,17 +1579,32 @@ def get_single_order_detail(
     return {"order": record}
 
 
+def caller_owns_order(
+    record: dict[str, Any],
+    current_user: Optional[User],
+    receipt_token: Optional[str],
+) -> bool:
+    """Admin, the signed-in buyer, or the holder of this order's HMAC receipt token."""
+    order_email = str(record.get("customer_email") or "").strip().lower()
+    if current_user is not None:
+        if resolve_user_role(current_user) == "admin":
+            return True
+        order_uid = record.get("user_id")
+        if order_uid is not None and int(order_uid) == int(current_user.id):
+            return True
+        if order_email and same_email(current_user.email, order_email):
+            return True
+    return verify_order_receipt_token(int(record.get("order_id") or 0), order_email, receipt_token)
+
+
 class OrderStatusUpdate(BaseModel):
     status: str = Field(..., min_length=2, max_length=64)
 
 
 @router.get("/api/orders/admin/all")
 def list_all_orders_admin(
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_role(["admin"])),
 ):
-    if resolve_user_role(current_user) != "admin":
-        raise HTTPException(status_code=403, detail="Admin access required.")
-
     with _MEM_ORDERS_LOCK:
         mem_by_id = {
             int(o["order_id"]): dict(o)
@@ -1661,11 +1653,8 @@ def list_all_orders_admin(
 def update_order_status_admin(
     order_id: int,
     payload: OrderStatusUpdate,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_role(["admin"])),
 ):
-    if resolve_user_role(current_user) != "admin":
-        raise HTTPException(status_code=403, detail="Admin access required.")
-
     clean_status = payload.status.strip()
     dispatch_map = {
         "confirmed": "QUEUED_FOR_PACKING",

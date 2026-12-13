@@ -7,14 +7,18 @@ from functools import partial
 from threading import Lock
 from typing import Any, Optional
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from langchain_core.messages import AIMessage
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
+from app.agent.identity import AgentIdentity, set_agent_identity
 from app.agent.multi_agent_orchestrator import (
     multi_agent_app as agent_app,
+    remember_thread,
 )
+from app.core.security import get_current_user, get_optional_current_user, resolve_user_role
+from app.models import User
 from app.agent.voice_formatter import sanitize_spoken_text
 from app.services.audit_service import (
     fetch_ctrlx_audit_logs,
@@ -70,10 +74,10 @@ class ChatRequest(BaseModel):
     current_route: Optional[str] = Field(default=None, max_length=200)
     viewing_product_id: Optional[int] = Field(default=None)
     selected_variant: Optional[str] = Field(default=None, max_length=100)
-    visible_product_ids: Optional[list[int]] = Field(default=None)
+    visible_product_ids: Optional[list[int]] = Field(default=None, max_length=100)
     cart_item_count: Optional[int] = Field(default=None)
     cart_total: Optional[float] = Field(default=None)
-    cart_items: Optional[list[dict[str, Any]]] = Field(default=None)
+    cart_items: Optional[list[dict[str, Any]]] = Field(default=None, max_length=100)
     user_email: Optional[str] = Field(default=None, max_length=200)
     pending_confirmation: Optional[dict[str, Any]] = Field(default=None)
     confirm_pending_action: bool = Field(default=False)
@@ -470,6 +474,23 @@ def _extract_agent_payload(
     }
 
 
+def _bind_identity(user: Optional[User], thread_id: str) -> str:
+    """Bind tools to the JWT user and namespace the thread so no caller can resume another's."""
+    identity = (
+        AgentIdentity(
+            user_id=int(user.id),
+            email=str(user.email).strip().lower(),
+            is_admin=resolve_user_role(user) == "admin",
+        )
+        if user is not None
+        else None
+    )
+    set_agent_identity(identity)
+    scoped = f"{identity.user_id if identity else 'guest'}:{thread_id}"
+    remember_thread(scoped)
+    return scoped
+
+
 # ===========================================================================
 # CHAT ENDPOINT
 # ===========================================================================
@@ -479,17 +500,18 @@ def _extract_agent_payload(
 )
 async def chat_with_agent(
     request: ChatRequest,
+    current_user: Optional[User] = Depends(get_optional_current_user),
 ):
     logger.info(
         "--- AGENT SESSION | Thread ID: %s ---",
         request.thread_id,
     )
 
-    # Avoid dumping arbitrarily large user messages into production logs.
-    logger.info(
-        "User Input: %r",
-        request.user_input[:300],
-    )
+    # Message text is personal data: log its size only.
+    logger.info("User input length: %d", len(request.user_input))
+
+    started_at = time.perf_counter()
+    scoped_thread_id = _bind_identity(current_user, request.thread_id)
 
     try:
         screen_context = {
@@ -500,7 +522,9 @@ async def chat_with_agent(
             "cart_item_count": request.cart_item_count,
             "cart_total": request.cart_total,
             "cart_items": request.cart_items,
-            "user_email": request.user_email,
+            "user_email": (
+                current_user.email.strip().lower() if current_user is not None else None
+            ),
             "pending_confirmation": request.pending_confirmation,
             "confirm_pending_action": request.confirm_pending_action,
         }
@@ -520,13 +544,7 @@ async def chat_with_agent(
             "spoken_summary": None,
         }
 
-        config = {
-            "configurable": {
-                "thread_id": (
-                    request.thread_id
-                )
-            }
-        }
+        config = {"configurable": {"thread_id": scoped_thread_id}}
 
         logger.info(
             "Executing Agent Graph..."
@@ -538,8 +556,6 @@ async def chat_with_agent(
         # Run them in FastAPI's thread pool so a slow LLM/database request
         # does not block the server's async event loop.
         # ---------------------------------------------------------------
-
-        started_at = time.perf_counter()
 
         invoke_agent = partial(
             agent_app.invoke,
@@ -643,7 +659,7 @@ async def chat_with_agent(
 
     except Exception:
         logger.exception("AGENT EXECUTION FAILED — activating deterministic catalog fallback")
-        latency_ms = round((time.perf_counter() - start_ts) * 1000.0, 2)
+        latency_ms = round((time.perf_counter() - started_at) * 1000.0, 2)
         append_audit_log(
             {
                 "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -671,11 +687,11 @@ async def chat_with_agent(
                 query=request.user_input,
                 limit=4,
             )
-            matched = fallback_res.get("products") or []
+            matched = list(fallback_res or [])
             spoken = build_product_list_spoken_summary(
                 matched,
                 user_query=request.user_input,
-                used_fallback=bool(fallback_res.get("used_relaxed_fallback")),
+                used_fallback=False,
             )
             if matched:
                 md_lines = [
@@ -694,7 +710,9 @@ async def chat_with_agent(
                 )
 
             return {
+                "status": "success",
                 "reply": reply_md,
+                "response": reply_md,
                 "display_markdown": reply_md,
                 "spoken_summary": sanitize_spoken_text(spoken),
                 "routed_agent": "Deterministic_Catalog_Fallback",
@@ -730,20 +748,17 @@ async def chat_with_agent(
 )
 async def approve_agent_action(
     request: ApproveRequest,
+    current_user: User = Depends(get_current_user),
 ):
     logger.info(
         "--- AGENT APPROVAL | Thread ID: %s ---",
         request.thread_id,
     )
 
+    scoped_thread_id = _bind_identity(current_user, request.thread_id)
+
     try:
-        config = {
-            "configurable": {
-                "thread_id": (
-                    request.thread_id
-                )
-            }
-        }
+        config = {"configurable": {"thread_id": scoped_thread_id}}
 
         logger.info(
             "Resuming Agent Graph..."

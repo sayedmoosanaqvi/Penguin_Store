@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import time
 from collections import deque
 from threading import Lock
@@ -21,10 +22,11 @@ _RATE_BUCKETS: dict[str, deque[float]] = {}
 MAX_RATE_BUCKETS = 4096
 
 # (allowed_methods, exact_paths, prefix_paths, window_seconds, max_requests, group_name)
+# A group shares one bucket per client, so rotating path parameters cannot reset the window.
 _RATE_RULES: tuple[tuple[frozenset[str], tuple[str, ...], tuple[str, ...], float, int, str], ...] = (
     (
         frozenset({"POST"}),
-        ("/login", "/signup", "/api/v1/auth/login", "/api/v1/auth/register"),
+        ("/login", "/signup"),
         ("/api/v1/auth/",),
         60.0,
         15,
@@ -37,14 +39,40 @@ _RATE_RULES: tuple[tuple[frozenset[str], tuple[str, ...], tuple[str, ...], float
             "/api/v1/ai/speak",
             "/api/agent/chat",
             "/api/agent/approve",
+            "/api/agent/admin-command",
             "/api/v1/search/multimodal",
             "/api/search/multimodal",
             "/api/search/visual",
+            "/api/v1/search/visual",
         ),
         (),
         60.0,
-        25,
+        40,
         "ai_compute",
+    ),
+    (
+        frozenset({"POST"}),
+        ("/api/v1/mcp/simulate-agent",),
+        (),
+        60.0,
+        8,
+        "agent_simulator",
+    ),
+    (
+        frozenset({"POST"}),
+        ("/mcp",),
+        (),
+        60.0,
+        90,
+        "mcp",
+    ),
+    (
+        frozenset({"POST"}),
+        ("/api/v1/rfq", "/api/v1/mcp/keys"),
+        (),
+        60.0,
+        15,
+        "lead_and_keys",
     ),
     (
         frozenset({"POST", "GET"}),
@@ -53,12 +81,13 @@ _RATE_RULES: tuple[tuple[frozenset[str], tuple[str, ...], tuple[str, ...], float
             "/api/v1/orders/",
             "/create-checkout-session",
             "/api/v1/stripe/create-checkout-session",
+            "/api/v1/stripe/verify-session",
             "/api/premium-subscriptions/checkout",
             "/api/payments/checkout-status",
         ),
-        ("/api/v1/stripe/verify-session/",),
+        ("/api/v1/stripe/verify-session/", "/api/v1/stripe/cancel-order/", "/api/stripe/cancel-order/"),
         60.0,
-        20,
+        30,
         "checkout_stripe",
     ),
 )
@@ -109,7 +138,19 @@ def _match_rate_rule(method: str, path: str) -> tuple[float, int, str] | None:
 
 
 def _client_ip(request: Request) -> str:
-    forwarded = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+    """Resolve the caller's address without trusting client-written header values.
+
+    Render sits behind Cloudflare, which overwrites `CF-Connecting-IP`. Elsewhere only the
+    right-most `X-Forwarded-For` hop (added by the nearest proxy) is used: the left-most
+    entries are whatever the client chose to send.
+    """
+    if os.getenv("RENDER") or os.getenv("TRUST_CF_HEADERS"):
+        cf_ip = (
+            request.headers.get("CF-Connecting-IP") or request.headers.get("True-Client-IP") or ""
+        ).strip()
+        if cf_ip:
+            return cf_ip[:64]
+    forwarded = request.headers.get("X-Forwarded-For", "").split(",")[-1].strip()
     if forwarded:
         return forwarded[:64]
     return request.client.host if request.client else "unknown"
@@ -138,7 +179,7 @@ async def security_and_rate_limit_middleware(request: Request, call_next):
     if rule is not None:
         window, limit, group = rule
         ip = _client_ip(request)
-        bucket_key = f"{ip}:{group}:{path}"
+        bucket_key = f"{ip}:{group}"
         now = time.monotonic()
 
         with _RATE_LOCK:

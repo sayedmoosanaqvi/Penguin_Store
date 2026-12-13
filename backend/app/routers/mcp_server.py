@@ -19,7 +19,7 @@ from starlette.concurrency import run_in_threadpool
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.security import get_current_user, get_optional_current_user, resolve_user_role
-from app.mcp import audit, registry
+from app.mcp import audit, plans, registry
 from app.mcp import auth as mcp_auth
 from app.mcp.protocol import (
     INTERNAL_ERROR,
@@ -31,6 +31,7 @@ from app.mcp.protocol import (
     META_SERVER_INFO,
     METHOD_NOT_FOUND,
     PARSE_ERROR,
+    RATE_LIMITED,
     SUPPORTED_VERSIONS,
     JSONRPCRequest,
     MCPError,
@@ -302,6 +303,20 @@ async def mcp_endpoint(request: Request, db: Session = Depends(get_db)):
                 key_id=principal.key_id,
             )
 
+        if (
+            principal is not None
+            and principal.auth_type == "api_key"
+            and req.method == "tools/call"
+        ):
+            allowed, usage = await run_in_threadpool(plans.consume, principal.user_id, principal.role)
+            if not allowed:
+                raise MCPError(
+                    RATE_LIMITED,
+                    f"Daily quota reached for the {usage['plan_name']} plan.",
+                    data=usage,
+                    http_status=429,
+                )
+
         result = await run_in_threadpool(_dispatch, req, version, principal)
         payload = success_response(req.id, result)
 
@@ -379,7 +394,7 @@ async def mcp_well_known():
 
 class MCPKeyCreate(BaseModel):
     name: str = Field(..., min_length=1, max_length=80)
-    scopes: list[str] = Field(default_factory=lambda: sorted(mcp_auth.CUSTOMER_SCOPES))
+    scopes: Optional[list[str]] = Field(default=None, max_length=8)
     expires_in_days: Optional[int] = Field(default=90, ge=1, le=365)
 
 
@@ -393,12 +408,18 @@ def _key_store_unavailable() -> HTTPException:
 @router.post("/api/v1/mcp/keys", status_code=status.HTTP_201_CREATED)
 def create_mcp_key(payload: MCPKeyCreate, current_user: User = Depends(get_current_user)):
     role = resolve_user_role(current_user)
-    scopes = list(dict.fromkeys(payload.scopes))
+    plan = plans.plan_for(current_user.id, role)
+    scopes = list(dict.fromkeys(plan["scopes"] if payload.scopes is None else payload.scopes))
     invalid = [s for s in scopes if s not in mcp_auth.ALL_SCOPES]
     if invalid or not scopes:
         raise HTTPException(status_code=422, detail=f"Unknown or empty scopes: {invalid or scopes}")
     if mcp_auth.SCOPE_ADMIN_READ in scopes and role != "admin":
         raise HTTPException(status_code=403, detail="Only administrators can mint admin:read keys.")
+    if mcp_auth.SCOPE_B2B_WRITE in scopes and mcp_auth.SCOPE_B2B_WRITE not in plan["scopes"]:
+        raise HTTPException(
+            status_code=403,
+            detail="b2b:write is part of the Enterprise Procurement API plan (Penguin Pro).",
+        )
     try:
         plaintext, row = mcp_auth.create_key(
             current_user.id, current_user.email, payload.name, scopes, payload.expires_in_days
@@ -440,6 +461,15 @@ def revoke_mcp_key(key_id: int, current_user: User = Depends(get_current_user)):
 # ---------------------------------------------------------------------------
 # Telemetry + Autonomous External Buyer Agent
 # ---------------------------------------------------------------------------
+
+
+@router.get("/api/v1/mcp/usage")
+def mcp_usage(current_user: User = Depends(get_current_user)):
+    plan = plans.plan_for(current_user.id, resolve_user_role(current_user))
+    return {
+        **plans.usage_snapshot(plan, plans.used_today(current_user.id)),
+        "tiers": list(plans.PLANS.values()),
+    }
 
 
 @router.get("/api/v1/mcp/telemetry")

@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 
 import 'package:penguin_store/config/api_config.dart';
+import 'package:penguin_store/core/services/secure_storage_service.dart';
 import 'package:penguin_store/features/shop/models/product_model.dart';
 import 'package:penguin_store/features/shop/services/product_service.dart';
 import 'package:penguin_store/features/shop/services/showcase_3d_service.dart';
@@ -288,7 +289,9 @@ class ProductProvider with ChangeNotifier {
       final url = Uri.parse('$base/api/recommendations/for-user').replace(
         queryParameters: {'email': key, 'limit': '5'},
       );
-      final response = await http.get(url).timeout(const Duration(seconds: 25));
+      final response = await http
+          .get(url, headers: await SecureStorageService.jsonHeaders())
+          .timeout(const Duration(seconds: 25));
       if (response.statusCode == 200) {
         final data = jsonDecode(response.body);
         if (data is Map && data['products'] is List) {

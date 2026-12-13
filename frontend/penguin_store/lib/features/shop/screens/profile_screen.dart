@@ -398,6 +398,18 @@ class ProfileScreen extends StatelessWidget {
                     onTap: () => context.push('/ctrlx'),
                   ),
                   _ProfileTile(
+                    icon: Icons.workspace_premium_outlined,
+                    title: 'Penguin Pro',
+                    subtitle: 'Membership perks and billing',
+                    onTap: () => context.push('/premium'),
+                  ),
+                  _ProfileTile(
+                    icon: Icons.hub_outlined,
+                    title: 'MCP Agent Hub',
+                    subtitle: 'API keys, plans and live tool calls',
+                    onTap: () => context.push('/mcp-hub'),
+                  ),
+                  _ProfileTile(
                     icon: Icons.grid_view_rounded,
                     title: 'Discover Products',
                     subtitle: 'Explore products and categories',

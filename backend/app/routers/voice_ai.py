@@ -469,6 +469,16 @@ def is_whisper_hallucination_or_silence(
     return False
 
 
+def _has_audio_signature(data: bytes) -> bool:
+    head = data[:12]
+    return (
+        head[:4] in (b"RIFF", b"OggS", b"fLaC", b"\x1a\x45\xdf\xa3")
+        or head[4:8] == b"ftyp"
+        or head[:3] == b"ID3"
+        or head[:2] in (b"\xff\xfb", b"\xff\xf3", b"\xff\xf2")
+    )
+
+
 def _detect_audio_extension(
     audio_bytes: bytes,
     filename: str,
@@ -638,6 +648,10 @@ async def transcribe_audio(
             "was_repaired": False,
             "message": "Didn't catch that clearly — please speak closer to the mic and try again.",
         }
+
+    declared = (file.content_type or "").lower()
+    if not _has_audio_signature(audio_bytes) and not declared.startswith(("audio/", "video/")):
+        raise HTTPException(status_code=415, detail="Upload an audio recording.")
 
     filename = (file.filename or "recording.webm").strip() or "recording.webm"
     detected_ext = _detect_audio_extension(
@@ -819,10 +833,10 @@ async def synthesize_speech(payload: SpeakRequest):
 @router.post("/api/search/multimodal")
 async def multimodal_rrf_search(
     file: Optional[UploadFile] = File(default=None),
-    query: Optional[str] = Form(default=None),
+    query: Optional[str] = Form(default=None, max_length=300),
     min_price: Optional[float] = Form(default=None),
     max_price: Optional[float] = Form(default=None),
-    category: Optional[str] = Form(default=None),
+    category: Optional[str] = Form(default=None, max_length=100),
     only_3d: bool = Form(default=False),
 ):
     """

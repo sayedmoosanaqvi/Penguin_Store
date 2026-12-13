@@ -11,6 +11,7 @@ import 'package:provider/provider.dart';
 import 'package:penguin_store/config/api_config.dart';
 import 'package:penguin_store/core/providers/voice_provider.dart';
 import 'package:penguin_store/core/routing/app_router.dart';
+import 'package:penguin_store/core/services/secure_storage_service.dart';
 import 'package:penguin_store/core/services/voice_action_dispatcher.dart';
 import 'package:penguin_store/features/shop/models/product_model.dart';
 import 'package:penguin_store/features/shop/providers/cart_provider.dart';
@@ -465,6 +466,8 @@ class _PenguinVoiceConciergeSheetState extends State<PenguinVoiceConciergeSheet>
   }) async {
     final clean = query.trim();
     if (clean.isEmpty) return;
+    // Leave the heard words in the input so they can be corrected and resent.
+    if (isVoice) _textCtrl.text = clean;
 
     final voice = context.read<VoiceProvider>();
     voice.primeSpeech();
@@ -497,10 +500,7 @@ class _PenguinVoiceConciergeSheetState extends State<PenguinVoiceConciergeSheet>
       final res = await http
           .post(
             Uri.parse('$base/api/agent/chat'),
-            headers: const {
-              'Content-Type': 'application/json',
-              'Accept': 'application/json',
-            },
+            headers: await SecureStorageService.jsonHeaders(),
             body: jsonEncode({
               'user_input': clean,
               'thread_id': voice.conciergeThreadId,

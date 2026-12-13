@@ -13,6 +13,7 @@ import 'package:penguin_store/features/shop/screens/home_screen.dart';
 import 'package:penguin_store/features/shop/screens/mcp_hub_screen.dart';
 import 'package:penguin_store/features/shop/screens/notification_screen.dart';
 import 'package:penguin_store/features/shop/screens/order_tracking_screen.dart';
+import 'package:penguin_store/features/shop/screens/premium_subscription_screen.dart';
 import 'package:penguin_store/features/shop/screens/product_details_screen.dart';
 import 'package:penguin_store/features/shop/screens/profile_screen.dart';
 import 'package:penguin_store/features/shop/screens/showcase_3d_screen.dart';
@@ -183,6 +184,10 @@ final GoRouter appRouter = GoRouter(
     GoRoute(
       path: '/mcp-hub',
       builder: (context, state) => const McpHubScreen(),
+    ),
+    GoRoute(
+      path: '/premium',
+      builder: (context, state) => const PremiumSubscriptionScreen(),
     ),
     GoRoute(
       path: '/showcase-3d',

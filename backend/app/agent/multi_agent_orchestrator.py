@@ -10,6 +10,9 @@ from typing import Annotated, Any, Optional, Sequence, TypedDict
 from dotenv import load_dotenv
 from langchain_core.messages import AIMessage, BaseMessage
 from langchain_groq import ChatGroq
+from collections import OrderedDict
+from threading import Lock
+
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, StateGraph
 from langgraph.graph.message import add_messages
@@ -1682,6 +1685,21 @@ def retrieval_agent(
                 confirmed=True,
             )
             db_ms = round((time.perf_counter() - t_conf) * 1000.0, 2)
+            if rfq_commit.get("status") != "executed":
+                failed = rfq_commit["spoken_summary"]
+                return {
+                    "messages": [AIMessage(content=failed)],
+                    "spoken_summary": failed,
+                    "client_action": None,
+                    "client_actions": [],
+                    "executed_actions": [],
+                    "pending_confirmation": None,
+                    "routed_agent": "VoiceConcierge (B2BDesk)",
+                    "data_type": "text",
+                    "suggested_products": recent_products,
+                    "reasoning_steps": reasoning_steps,
+                    "action_logs": _make_action_log("VoiceConcierge", ["create_b2b_rfq"], "failed", "not committed"),
+                }
             ca = rfq_commit["client_action"]
             ea = rfq_commit["executed_action"]
             spoken = rfq_commit["spoken_summary"]
@@ -3313,6 +3331,22 @@ def logistics_agent(
             user_email=screen_ctx.get("user_email"),
         )
         db_ms = round((time.perf_counter() - t_lat) * 1000.0, 2)
+        if not lookup_res.get("found"):
+            return {
+                "messages": [AIMessage(content=lookup_res["spoken_summary"])],
+                "spoken_summary": lookup_res["spoken_summary"],
+                "client_action": None,
+                "routed_agent": "CustomerAgent (Logistics)",
+                "data_type": "text",
+                "suggested_products": [],
+                "bundle": None,
+                "cart_action": None,
+                "order_action": None,
+                "reasoning_steps": steps,
+                "action_logs": _make_action_log(
+                    "CustomerAgent", ["lookup_order_status"], "not_found", "no owned order"
+                ),
+            }
         ord_obj = lookup_res["order"]
         oid = lookup_res["order_id"]
         spoken = lookup_res["spoken_summary"]
@@ -3552,9 +3586,7 @@ def operations_agent(
     if ops_data.get("error"):
         return {
             "messages": [
-                AIMessage(
-                    content="I was unable to retrieve live store telemetry right now. Please try again."
-                )
+                AIMessage(content=str(ops_data["error"]))
             ],
             "routed_agent": "OperationsAgent",
             "data_type": "text",
@@ -4096,6 +4128,20 @@ workflow.add_edge(
 # ===========================================================================
 
 checkpointer = MemorySaver()
+
+# Conversation checkpoints live in process memory; cap the number of threads for 512 MB hosts.
+_MAX_THREADS = 200
+_THREAD_ORDER: "OrderedDict[str, None]" = OrderedDict()
+_THREAD_ORDER_LOCK = Lock()
+
+
+def remember_thread(thread_id: str) -> None:
+    with _THREAD_ORDER_LOCK:
+        _THREAD_ORDER.pop(thread_id, None)
+        _THREAD_ORDER[thread_id] = None
+        while len(_THREAD_ORDER) > _MAX_THREADS:
+            oldest, _ = _THREAD_ORDER.popitem(last=False)
+            checkpointer.delete_thread(oldest)
 
 
 # ===========================================================================

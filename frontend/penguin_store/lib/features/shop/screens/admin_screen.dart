@@ -9,6 +9,7 @@ import 'package:image_picker/image_picker.dart';
 import 'package:provider/provider.dart';
 
 import 'package:penguin_store/core/services/app_notifier.dart';
+import 'package:penguin_store/features/shop/admin/widgets/revenue_tab.dart';
 import 'package:penguin_store/core/widgets/penguin_brand_logo.dart';
 import 'package:penguin_store/features/shop/models/product_model.dart';
 import 'package:penguin_store/features/shop/providers/auth_provider.dart';
@@ -38,7 +39,7 @@ class _AdminScreenState extends State<AdminScreen>
   @override
   void initState() {
     super.initState();
-    _tabController = TabController(length: 4, vsync: this);
+    _tabController = TabController(length: 5, vsync: this);
   }
 
   @override
@@ -186,6 +187,10 @@ class _AdminScreenState extends State<AdminScreen>
               icon: Icon(Icons.analytics_rounded, size: 18),
               text: 'AI Evaluation (FYP)',
             ),
+            Tab(
+              icon: Icon(Icons.payments_rounded, size: 18),
+              text: 'Revenue',
+            ),
           ],
         ),
       ),
@@ -196,6 +201,7 @@ class _AdminScreenState extends State<AdminScreen>
           const _AdminRfqManagementTab(),
           const _AdminOrderHistory(),
           const _AdminAiEvaluationTab(),
+          const AdminRevenueTab(),
         ],
       ),
     );
@@ -2379,7 +2385,7 @@ class _AdminRfqManagementTabState extends State<_AdminRfqManagementTab> {
                             ),
                             const SizedBox(height: 6),
                             Text(
-                              'Buyer: ${rfq['company_name'] ?? 'Enterprise Buyer'} (${rfq['customer_email'] ?? rfq['requester_email'] ?? ''}) • Target Unit Price: ${currency.format(targetUsd)}${quotedUsd != null ? ' • Official Quote: ${currency.format(quotedUsd)}' : ''}',
+                              '${rfq['is_pro_buyer'] == true ? 'PRO MEMBER · ' : ''}Deal value: ${currency.format((rfq['deal_value'] as num?)?.toDouble() ?? 0.0)} · Buyer: ${rfq['company_name'] ?? 'Enterprise Buyer'} (${rfq['customer_email'] ?? rfq['requester_email'] ?? ''}) • Target Unit Price: ${currency.format(targetUsd)}${quotedUsd != null ? ' • Official Quote: ${currency.format(quotedUsd)}' : ''}',
                               style: GoogleFonts.inter(
                                 fontSize: 12.5,
                                 fontWeight: FontWeight.w600,
@@ -2669,21 +2675,30 @@ class _AdminAiEvaluationTabState extends State<_AdminAiEvaluationTab> {
       return const Center(child: CircularProgressIndicator());
     }
 
-    final p50 = (_summary?['p50_latency_ms'] as num?)?.toDouble() ?? 142.0;
-    final p95 = (_summary?['p95_latency_ms'] as num?)?.toDouble() ?? 380.0;
-    final trustAcc =
-        (_summary?['fake_review_precision'] as num?)?.toDouble() ?? 94.2;
-    final totalQueries = (_summary?['total_ai_events'] as num?)?.toInt() ?? 128;
+    final totalQueries = (_summary?['total_ai_events'] as num?)?.toInt() ?? 0;
+
+    // Unmeasured values show as a dash rather than a stand-in figure.
+    String metric(Object? value, {String unit = '', int decimals = 0}) =>
+        value is num ? '${value.toStringAsFixed(decimals)}$unit' : '—';
     final vm = _summary?['voice_and_multimodal'] is Map
         ? Map<String, dynamic>.from(_summary!['voice_and_multimodal'] as Map)
         : <String, dynamic>{};
 
     final kpis = [
-      ('p50 Inference Latency', '${p50.toStringAsFixed(0)} ms', Icons.speed),
-      ('p95 Tail Latency', '${p95.toStringAsFixed(0)} ms', Icons.timer_outlined),
       (
-        'Fake-Review Detection Precision',
-        '${trustAcc.toStringAsFixed(1)}%',
+        'p50 Inference Latency',
+        metric(_summary?['p50_latency_ms'], unit: ' ms'),
+        Icons.speed
+      ),
+      (
+        'p95 Tail Latency',
+        metric(_summary?['p95_latency_ms'], unit: ' ms'),
+        Icons.timer_outlined
+      ),
+      (
+        'Reviews Not Flagged as Suspicious',
+        metric(_summary?['authentic_review_share_percent'],
+            unit: '%', decimals: 1),
         Icons.verified_user_outlined,
       ),
       (
@@ -2693,22 +2708,23 @@ class _AdminAiEvaluationTabState extends State<_AdminAiEvaluationTab> {
       ),
       (
         'Voice STT Latency (Whisper)',
-        '${((vm['avg_stt_latency_ms'] as num?)?.toDouble() ?? 0.0).toStringAsFixed(0)} ms',
+        metric(vm['avg_stt_latency_ms'], unit: ' ms'),
         Icons.mic_rounded,
       ),
       (
         'Supabase Retrieval Latency',
-        '${((vm['avg_db_retrieval_ms'] as num?)?.toDouble() ?? 0.0).toStringAsFixed(0)} ms',
+        metric(vm['avg_db_retrieval_ms'], unit: ' ms'),
         Icons.storage_rounded,
       ),
       (
         'Voice Actions Executed',
-        '${(vm['voice_actions_executed'] as num?)?.toInt() ?? 0}',
+        metric(vm['voice_actions_executed']),
         Icons.bolt_rounded,
       ),
       (
         'Voice Session Success Rate',
-        '${((vm['voice_session_success_rate_percent'] as num?)?.toDouble() ?? 100.0).toStringAsFixed(1)}%',
+        metric(vm['voice_session_success_rate_percent'],
+            unit: '%', decimals: 1),
         Icons.record_voice_over_rounded,
       ),
     ];
@@ -2740,7 +2756,7 @@ class _AdminAiEvaluationTabState extends State<_AdminAiEvaluationTab> {
                           ),
                         ),
                         Text(
-                          'Real-time latency percentiles, Penguin Voice Concierge telemetry, review trust precision, and CSV export.',
+                          'Real-time latency percentiles, Penguin Voice Concierge telemetry, review trust signals, and CSV export.',
                           style: GoogleFonts.inter(
                             fontSize: 13,
                             color: colors.onSurfaceVariant,

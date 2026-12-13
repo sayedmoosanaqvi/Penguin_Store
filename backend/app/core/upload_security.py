@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import io
 import os
 import struct
 from fastapi import HTTPException
 
 MAX_IMAGE_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
 MAX_GLB_UPLOAD_BYTES = 25 * 1024 * 1024    # 25 MB
+# Caps decoded size: a tiny compressed file can otherwise expand past the 512 MB host limit.
+MAX_IMAGE_PIXELS = 40_000_000
 
 ALLOWED_IMAGE_EXTENSIONS: dict[str, str] = {
     ".jpg": "image/jpeg",
@@ -88,7 +91,22 @@ def validate_image_upload(
             detail="Invalid image binary header. File content does not match a supported image format.",
         )
 
+    _reject_oversized_dimensions(file_bytes)
     return detected
+
+
+def _reject_oversized_dimensions(file_bytes: bytes) -> None:
+    from PIL import Image
+
+    try:
+        with Image.open(io.BytesIO(file_bytes)) as img:
+            width, height = img.size
+    except Image.DecompressionBombError:
+        width, height = MAX_IMAGE_PIXELS, 2
+    except Exception:
+        return  # unreadable bodies are rejected by the decoder that consumes them
+    if width * height > MAX_IMAGE_PIXELS:
+        raise HTTPException(status_code=413, detail="Image dimensions are too large.")
 
 
 def validate_glb_upload(

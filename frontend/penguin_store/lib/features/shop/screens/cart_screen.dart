@@ -155,6 +155,7 @@ class _CartScreenState extends State<CartScreen> {
         await StripePaymentService.startCheckout(
           orderId: createdOrderId,
           currency: 'usd',
+          receiptToken: receiptToken,
         );
         return;
       }

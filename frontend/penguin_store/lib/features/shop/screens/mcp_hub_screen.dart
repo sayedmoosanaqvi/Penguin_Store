@@ -9,6 +9,8 @@ import 'package:provider/provider.dart';
 import 'package:penguin_store/config/api_config.dart';
 import 'package:penguin_store/core/services/app_notifier.dart';
 import 'package:penguin_store/features/shop/providers/auth_provider.dart';
+import 'package:penguin_store/features/shop/widgets/mcp_live_demo_card.dart';
+import 'package:penguin_store/features/shop/widgets/mcp_plan_card.dart';
 
 /// Interactive Model Context Protocol (MCP 2026-07-28 & 2025-11-25) Commerce Hub & Live Inspector
 class McpHubScreen extends StatefulWidget {
@@ -206,9 +208,13 @@ class _McpHubScreenState extends State<McpHubScreen>
       );
       if (res.statusCode == 200) {
         final data = jsonDecode(res.body);
-        if (data is List) {
+        if (data is Map && data['keys'] is List) {
           setState(() {
-            _userApiKeys = List<Map<String, dynamic>>.from(data);
+            _userApiKeys = (data['keys'] as List)
+                .whereType<Map>()
+                .map((k) => Map<String, dynamic>.from(k))
+                .where((k) => k['revoked_at'] == null)
+                .toList();
           });
         }
       }
@@ -261,7 +267,7 @@ class _McpHubScreenState extends State<McpHubScreen>
                   ),
                   CheckboxListTile(
                     title: const Text('b2b:write'),
-                    subtitle: const Text('Submit RFQs & wholesale requests'),
+                    subtitle: const Text('Submit RFQs (Enterprise plan / Penguin Pro)'),
                     value: scopeB2b,
                     onChanged: (v) => setModalState(() => scopeB2b = v ?? false),
                   ),
@@ -309,7 +315,7 @@ class _McpHubScreenState extends State<McpHubScreen>
                     if (res.statusCode == 201) {
                       final data = jsonDecode(res.body);
                       setState(() {
-                        _newGeneratedKey = data['api_key'];
+                        _newGeneratedKey = data['key'] as String?;
                       });
                       _loadUserKeys();
                     } else {
@@ -626,34 +632,18 @@ class _McpHubScreenState extends State<McpHubScreen>
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
                     Text(
-                      'Autonomous Execution Timeline (${_simulationResult!['hops_taken']} Hops · ${_simulationResult!['total_duration_ms']}ms)',
+                      'Autonomous Execution Timeline (${_simulationResult!['hop_count']} Hops · ${_simulationResult!['total_latency_ms']}ms)',
                       style: GoogleFonts.plusJakartaSans(
                         fontWeight: FontWeight.w800,
                         fontSize: 16,
                       ),
                     ),
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 4,
-                      ),
-                      decoration: BoxDecoration(
-                        color: _simulationResult!['status'] == 'completed'
-                            ? const Color(0xFF16A34A).withValues(alpha: 0.15)
-                            : const Color(0xFFEAB308).withValues(alpha: 0.15),
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                      child: Text(
-                        (_simulationResult!['status'] ?? 'COMPLETED')
-                            .toString()
-                            .toUpperCase(),
-                        style: TextStyle(
-                          color: _simulationResult!['status'] == 'completed'
-                              ? const Color(0xFF16A34A)
-                              : const Color(0xFFCA8A04),
-                          fontWeight: FontWeight.w900,
-                          fontSize: 11,
-                        ),
+                    Text(
+                      (_simulationResult!['mode'] ?? '').toString(),
+                      style: TextStyle(
+                        color: colors.onSurfaceVariant,
+                        fontWeight: FontWeight.w700,
+                        fontSize: 11,
                       ),
                     ),
                   ],
@@ -690,7 +680,7 @@ class _McpHubScreenState extends State<McpHubScreen>
                       ),
                       const SizedBox(height: 8),
                       Text(
-                        _simulationResult!['final_answer'] ?? '',
+                        (_simulationResult!['answer'] ?? '').toString(),
                         style: TextStyle(
                           fontSize: 13.5,
                           height: 1.5,
@@ -703,8 +693,8 @@ class _McpHubScreenState extends State<McpHubScreen>
                 const SizedBox(height: 16),
 
                 // Hop List
-                if (_simulationResult!['timeline'] is List)
-                  ...((_simulationResult!['timeline'] as List)
+                if (_simulationResult!['hops'] is List)
+                  ...((_simulationResult!['hops'] as List)
                       .map((hop) => _buildHopCard(hop as Map<String, dynamic>, colors, isDark))),
               ],
             ],
@@ -731,12 +721,12 @@ class _McpHubScreenState extends State<McpHubScreen>
     ColorScheme colors,
     bool isDark,
   ) {
-    final hopNum = hop['hop'] ?? 1;
-    final tool = hop['tool'] ?? 'tools/call';
-    final duration = hop['duration_ms'] ?? 0;
-    final summary = hop['summary'] ?? '';
-    final rpcReq = hop['rpc_request'];
-    final rpcResp = hop['rpc_response'];
+    final hopNum = hop['step'] ?? 1;
+    final tool = hop['name'] ?? hop['method'] ?? 'tools/call';
+    final duration = hop['latency_ms'] ?? 0;
+    final summary = (hop['label'] ?? '').toString();
+    final rpcReq = hop['request'];
+    final rpcResp = hop['response'];
 
     return Card(
       margin: const EdgeInsets.only(bottom: 12),
@@ -862,6 +852,8 @@ class _McpHubScreenState extends State<McpHubScreen>
                 colors: colors,
                 isDark: isDark,
               ),
+              const SizedBox(height: 14),
+              McpLiveDemoCard(onFinished: _loadTelemetry),
               const SizedBox(height: 18),
 
               // Controls row
@@ -1052,6 +1044,9 @@ class _McpHubScreenState extends State<McpHubScreen>
                 colors: colors,
                 isDark: isDark,
               ),
+              const SizedBox(height: 18),
+
+              const McpPlanCard(),
               const SizedBox(height: 18),
 
               // Newly Generated Plaintext Key Alert

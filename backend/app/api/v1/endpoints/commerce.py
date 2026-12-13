@@ -156,13 +156,13 @@ def _check_verified_purchase(db: Optional[Session], user_email: str, product_id:
 
     # 2. Check Supabase HTTPS `orders` + `order_items` (inspects payment_status column cleanly)
     try:
-        from app.core.supabase_rest import get_supabase_client
+        from app.core.supabase_rest import escape_like, get_supabase_client, same_email
 
         client = get_supabase_client()
         ord_res = (
             client.table("orders")
             .select("*")
-            .ilike("customer_email", clean_email)
+            .ilike("customer_email", escape_like(clean_email))
             .order("id", desc=True)
             .limit(50)
             .execute()
@@ -170,6 +170,8 @@ def _check_verified_purchase(db: Optional[Session], user_email: str, product_id:
         valid_order_ids: list[int] = []
         for o in ord_res.data or []:
             if not isinstance(o, dict) or not o.get("id"):
+                continue
+            if not same_email(o.get("customer_email"), clean_email):
                 continue
             pay_status = str(o.get("payment_status") or "cod_confirmed").strip().lower()
             if pay_status not in disallowed_payment:
@@ -451,7 +453,11 @@ def list_product_reviews(
 async def get_product_review_insights_endpoint(
     product_id: int,
     refresh: bool = False,
+    current_user: Optional[User] = Depends(get_optional_current_user),
 ):
+    refresh = bool(
+        refresh and current_user is not None and resolve_user_role(current_user) == "admin"
+    )
     from app.core.database import SessionLocal
     from app.core.supabase_rest import fetch_product_by_id_https
 

@@ -1,4 +1,5 @@
 import logging
+import hmac
 import os
 import time
 import urllib.request
@@ -398,11 +399,15 @@ def _read_limited_upload(
 def _download_remote_image(
     image_url: str,
     max_bytes: int,
+    allowed_hosts: set[str] | None = None,
 ) -> bytes:
     """
     Download an image from a product URL while enforcing a hard
     memory limit.
     """
+
+    if urlsplit(image_url).scheme not in ("http", "https"):
+        raise ValueError("Only http(s) image URLs can be fetched.")
 
     request = urllib.request.Request(
         image_url,
@@ -415,6 +420,9 @@ def _download_remote_image(
         request,
         timeout=IMAGE_DOWNLOAD_TIMEOUT,
     ) as response:
+
+        if allowed_hosts is not None and urlsplit(response.geturl()).hostname not in allowed_hosts:
+            raise ValueError("Image host redirected outside the allowlist.")
 
         content_length = response.headers.get("Content-Length")
 
@@ -1209,6 +1217,7 @@ async def proxy_product_image(
     S3 application/octet-stream headers.
     """
     target_url: str | None = None
+    restrict_hosts: set[str] | None = None
 
     if product_id is not None:
         def _lookup_url() -> str | None:
@@ -1232,6 +1241,7 @@ async def proxy_product_image(
             and parsed.hostname in ALLOWED_PROXY_HOSTS
         ):
             target_url = url.strip()
+            restrict_hosts = ALLOWED_PROXY_HOSTS
 
     if not target_url:
         raise HTTPException(
@@ -1244,6 +1254,7 @@ async def proxy_product_image(
             _download_remote_image,
             target_url,
             MAX_INDEX_IMAGE_BYTES,
+            restrict_hosts,
         )
     except Exception as exc:
         logger.warning("Image proxy failed for %s: %s", target_url, exc)
@@ -1283,18 +1294,13 @@ def index_existing_products(
     """
     Find products without a 2048-D image embedding, download their
     images, generate embeddings, and save them to image_embedding_v2.
-    Requires Admin JWT or X-Agent-Key (or local development loopback).
+    Requires Admin JWT or X-Agent-Key.
     """
     api_key = request.headers.get("X-Agent-Key", "").strip()
-    is_local_dev = (
-        os.getenv("ENVIRONMENT", "development").lower() == "development"
-        and request.client is not None
-        and request.client.host in ("127.0.0.1", "::1", "localhost")
-    )
-    has_agent_key = bool(api_key and api_key == AGENT_API_KEY)
+    has_agent_key = bool(api_key and hmac.compare_digest(api_key.encode(), AGENT_API_KEY.encode()))
     has_admin_jwt = bool(current_user and resolve_user_role(current_user) == "admin")
 
-    if not (is_local_dev or has_agent_key or has_admin_jwt):
+    if not (has_agent_key or has_admin_jwt):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Administrator or agent credentials required to index inventory.",

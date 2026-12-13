@@ -73,6 +73,25 @@ _SEARCH_SYNONYM_MAP: dict[str, list[str]] = {
 }
 
 
+def escape_like(value: str) -> str:
+    """Neutralise LIKE/ILIKE wildcards in user-controlled values.
+
+    PostgREST also rewrites `*` to `%`, which cannot be escaped, so it is narrowed to the
+    single-character wildcard. Callers must still confirm exact equality with `same_email`.
+    """
+    return (
+        (value or "")
+        .replace("\\", "\\\\")
+        .replace("%", "\\%")
+        .replace("_", "\\_")
+        .replace("*", "_")
+    )
+
+
+def same_email(left: Any, right: Any) -> bool:
+    return str(left or "").strip().lower() == str(right or "").strip().lower()
+
+
 def is_product_active_row(row: dict[str, Any]) -> bool:
     """Single source of truth for whether a raw DB product row is active/public."""
     try:
@@ -792,11 +811,11 @@ def fetch_user_by_email_https(email: str) -> Optional[User]:
     res = (
         client.table("users")
         .select("*")
-        .ilike("email", clean)
-        .limit(1)
+        .ilike("email", escape_like(clean))
+        .limit(5)
         .execute()
     )
-    rows = res.data or []
+    rows = [r for r in (res.data or []) if same_email(r.get("email"), clean)]
     if not rows:
         return None
     r = rows[0]

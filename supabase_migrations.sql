@@ -1002,3 +1002,52 @@ CREATE INDEX IF NOT EXISTS idx_orders_stripe_session_id
     WHERE stripe_session_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_orders_pending_reconcile
     ON orders (payment_status, created_at DESC);
+
+
+-- ============================================================================
+-- 22. LEAST PRIVILEGE: RPC lockdown and removal of client-reachable policies
+-- The app reaches Supabase only through FastAPI with the service_role key, so the
+-- public `anon` / `authenticated` keys need no access to customer data or writes.
+-- ============================================================================
+
+-- 22.1 SECURITY DEFINER functions are executable by PUBLIC by default, which let any
+-- holder of the anon key change stock or another user's cart through PostgREST RPC.
+REVOKE ALL ON FUNCTION decrement_product_stock_atomic(INTEGER, INTEGER) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION decrement_stock_atomic(INTEGER, INTEGER) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION increment_stock_atomic(INTEGER, INTEGER) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION upsert_cart_item_atomic(INTEGER, INTEGER, INTEGER, VARCHAR, VARCHAR) FROM PUBLIC, anon, authenticated;
+
+GRANT EXECUTE ON FUNCTION decrement_product_stock_atomic(INTEGER, INTEGER) TO service_role;
+GRANT EXECUTE ON FUNCTION decrement_stock_atomic(INTEGER, INTEGER) TO service_role;
+GRANT EXECUTE ON FUNCTION increment_stock_atomic(INTEGER, INTEGER) TO service_role;
+GRANT EXECUTE ON FUNCTION upsert_cart_item_atomic(INTEGER, INTEGER, INTEGER, VARCHAR, VARCHAR) TO service_role;
+
+ALTER FUNCTION decrement_product_stock_atomic(INTEGER, INTEGER) SET search_path = public;
+ALTER FUNCTION decrement_stock_atomic(INTEGER, INTEGER) SET search_path = public;
+ALTER FUNCTION increment_stock_atomic(INTEGER, INTEGER) SET search_path = public;
+ALTER FUNCTION upsert_cart_item_atomic(INTEGER, INTEGER, INTEGER, VARCHAR, VARCHAR) SET search_path = public;
+
+-- 22.2 Reviews and helpful votes carry e-mail addresses and user ids; the API masks them,
+-- a direct anon SELECT would not.
+DROP POLICY IF EXISTS "Public read reviews" ON reviews;
+DROP POLICY IF EXISTS "Public read review_helpful_votes" ON review_helpful_votes;
+
+-- 22.3 Email-claim policies belong to Supabase Auth, which this app does not use. A
+-- self-registered Supabase Auth account with someone else's address would satisfy them.
+DROP POLICY IF EXISTS "Users read own profile" ON users;
+DROP POLICY IF EXISTS "Users read own orders" ON orders;
+DROP POLICY IF EXISTS "Users read own rfq_requests" ON rfq_requests;
+DROP POLICY IF EXISTS "Users manage own wishlists" ON wishlists;
+DROP POLICY IF EXISTS "Users manage own favorites" ON favorites;
+DROP POLICY IF EXISTS "Users manage own mcp_api_keys" ON mcp_api_keys;
+DROP POLICY IF EXISTS "Admins read mcp_audit_logs" ON mcp_audit_logs;
+
+-- 22.4 Explicit service_role policy for the billing table
+DROP POLICY IF EXISTS "Service role full premium_subscriptions" ON premium_subscriptions;
+CREATE POLICY "Service role full premium_subscriptions" ON premium_subscriptions
+    FOR ALL USING (auth.role() = 'service_role')
+    WITH CHECK (auth.role() = 'service_role');
+
+-- 22.5 Index backing the per-user daily MCP quota count
+CREATE INDEX IF NOT EXISTS idx_mcp_audit_logs_user_method_created
+    ON mcp_audit_logs (user_id, method, created_at DESC);

@@ -13,6 +13,7 @@ import 'package:penguin_store/features/shop/providers/shop_state_provider.dart';
 import 'package:penguin_store/features/shop/services/visual_search_service.dart';
 import 'package:penguin_store/core/providers/voice_provider.dart';
 import 'package:penguin_store/features/shop/widgets/voice_concierge_overlay.dart';
+import 'package:penguin_store/features/shop/widgets/capability_grid.dart';
 import 'package:penguin_store/features/shop/widgets/top_nav_bar.dart';
 import 'package:penguin_store/features/shop/widgets/right_drawer.dart';
 import 'package:penguin_store/features/shop/widgets/product_card.dart';
@@ -216,11 +217,12 @@ class _HomeScreenState extends State<HomeScreen>
                   _buildSearchBar(theme),
                   if (_searchQuery.trim().isEmpty) ...[
                     _buildQuickCategories(theme),
-                    _buildWelcomeBanner(theme),
                     _buildAiBanner(theme),
-                    const SizedBox(height: 10),
-                    _build3DBanner(theme),
-                    const SizedBox(height: 14),
+                    CapabilityGrid(
+                      onVisualSearch: _openVisualCamera,
+                      onVoice: () => GlobalVoiceOverlay.openConcierge(),
+                    ),
+                    const SizedBox(height: 4),
                     const TrendingCarousel(country: 'Pakistan'),
 
                     // Recommendations follow the authenticated account.
@@ -557,77 +559,6 @@ class _HomeScreenState extends State<HomeScreen>
     );
   }
 
-  Widget _buildWelcomeBanner(ThemeData theme) {
-    return Container(
-      width: double.infinity,
-      margin: const EdgeInsets.fromLTRB(12, 6, 12, 10),
-      padding: const EdgeInsets.symmetric(
-        horizontal: 14,
-        vertical: 12,
-      ),
-      decoration: BoxDecoration(
-        color: theme.colorScheme.surface,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(
-          color: theme.primaryColor.withValues(alpha: 0.12),
-        ),
-      ),
-      child: Row(
-        children: [
-          Container(
-            width: 39,
-            height: 39,
-            decoration: BoxDecoration(
-              color: theme.primaryColor.withValues(alpha: 0.1),
-              borderRadius: BorderRadius.circular(10),
-            ),
-            child: Icon(
-              Icons.storefront_rounded,
-              color: theme.primaryColor,
-              size: 21,
-            ),
-          ),
-          const SizedBox(width: 11),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  'Welcome to Penguin Store',
-                  style: TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w700,
-                    color: theme.colorScheme.onSurface,
-                  ),
-                ),
-                const SizedBox(height: 3),
-                Text(
-                  'Discover products powered by smart AI shopping.',
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    color: theme.colorScheme.onSurfaceVariant,
-                    fontSize: 10,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(width: 5),
-          IconButton(
-            tooltip: 'Discover Products',
-            onPressed: () => context.go('/discover'),
-            icon: Icon(
-              Icons.arrow_forward_ios_rounded,
-              size: 16,
-              color: theme.primaryColor,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
   Widget _buildAiBanner(ThemeData theme) {
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 12),
@@ -692,58 +623,6 @@ class _HomeScreenState extends State<HomeScreen>
               ),
             ],
           ),
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _build3DBanner(ThemeData theme) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 12),
-      child: PremiumInteractiveCard(
-        onTap: () => context.push('/showcase-3d'),
-        child: Container(
-          width: double.infinity,
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
-          decoration: BoxDecoration(
-            color: theme.colorScheme.surface,
-            borderRadius: BorderRadius.circular(12),
-            border: Border.all(color: theme.primaryColor.withValues(alpha: 0.22)),
-          ),
-          child: Row(
-            children: [
-              const Badge3D(),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      '3D Showcase',
-                      style: TextStyle(
-                        color: theme.colorScheme.onSurface,
-                        fontSize: 13,
-                        fontWeight: FontWeight.w800,
-                      ),
-                    ),
-                    const SizedBox(height: 3),
-                    Text(
-                      'Rotate and inspect products in interactive 3D.',
-                      style: TextStyle(
-                        color: theme.colorScheme.onSurfaceVariant,
-                        fontSize: 10,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              Icon(
-                Icons.arrow_forward_ios_rounded,
-                color: theme.primaryColor,
-                size: 14,
-              ),
-            ],
           ),
         ),
       ),

@@ -8,6 +8,7 @@ import 'package:uuid/uuid.dart';
 
 import 'package:penguin_store/config/api_config.dart';
 import 'package:penguin_store/core/providers/voice_provider.dart';
+import 'package:penguin_store/core/services/secure_storage_service.dart';
 import 'package:penguin_store/core/services/voice_action_dispatcher.dart';
 import 'package:penguin_store/core/widgets/animated_widgets.dart';
 import 'package:penguin_store/features/shop/models/product_model.dart';
@@ -28,6 +29,7 @@ class AgentMessage {
   final Map<String, dynamic>? bundle;
   final Map<String, dynamic>? comparison;
   final List<Map<String, dynamic>> reasoningSteps;
+  final List<String> toolsUsed;
   final String routedAgent;
 
   AgentMessage({
@@ -40,6 +42,7 @@ class AgentMessage {
     this.bundle,
     this.comparison,
     this.reasoningSteps = const [],
+    this.toolsUsed = const [],
     this.routedAgent = "CTRL-X",
   });
 }
@@ -191,10 +194,7 @@ class _CtrlXScreenState extends State<CtrlXScreen> {
       final response = await http
           .post(
             url,
-            headers: const {
-              'Content-Type': 'application/json',
-              'Accept': 'application/json',
-            },
+            headers: await SecureStorageService.jsonHeaders(),
             body: jsonEncode({
               "user_input": text,
               "thread_id": _threadId,
@@ -335,6 +335,12 @@ class _CtrlXScreenState extends State<CtrlXScreen> {
               bundle: bundleData,
               comparison: comparisonData,
               reasoningSteps: reasoningSteps,
+              toolsUsed: (data['action_logs'] as List? ?? const [])
+                  .whereType<Map>()
+                  .expand((log) => (log['tools'] as List? ?? const []))
+                  .map((tool) => tool.toString())
+                  .toSet()
+                  .toList(),
               routedAgent: routedAgent,
             ),
           );
@@ -1677,6 +1683,8 @@ class _CtrlXScreenState extends State<CtrlXScreen> {
                                     routedAgent: msg.routedAgent,
                                   ),
                                 _buildBubble(msg, theme, isDark),
+                                if (!isUser && msg.toolsUsed.isNotEmpty)
+                                  _ToolBadges(tools: msg.toolsUsed),
 
                                 // 1. Side-by-Side Comparison Matrix Card (Phase 1.2)
                                 if (!isUser && msg.comparison != null)
@@ -1966,6 +1974,34 @@ class _CtrlXScreenState extends State<CtrlXScreen> {
             ],
           ),
         ),
+      ),
+    );
+  }
+}
+
+/// Server tools that ran for this answer, as reported by the agent graph.
+class _ToolBadges extends StatelessWidget {
+  const _ToolBadges({required this.tools});
+
+  final List<String> tools;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.only(top: 4, bottom: 6, left: 4),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(Icons.verified_rounded, size: 13, color: colors.primary),
+          const SizedBox(width: 5),
+          Flexible(
+            child: Text(
+              'Tools run: ${tools.join(' + ')}',
+              style: TextStyle(fontSize: 11, color: colors.onSurfaceVariant),
+            ),
+          ),
+        ],
       ),
     );
   }

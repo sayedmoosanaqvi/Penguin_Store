@@ -1,280 +1,215 @@
+import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:go_router/go_router.dart';
+import 'package:http/http.dart' as http;
+import 'package:url_launcher/url_launcher.dart';
 
-class PremiumSubscriptionScreen extends StatelessWidget {
+import 'package:penguin_store/config/api_config.dart';
+import 'package:penguin_store/core/services/secure_storage_service.dart';
+
+/// Penguin Pro: live plan price, membership status, and Stripe checkout / billing portal.
+class PremiumSubscriptionScreen extends StatefulWidget {
   const PremiumSubscriptionScreen({super.key});
 
   @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final colors = theme.colorScheme;
+  State<PremiumSubscriptionScreen> createState() =>
+      _PremiumSubscriptionScreenState();
+}
 
-    return Scaffold(
-      backgroundColor: theme.scaffoldBackgroundColor,
-      appBar: AppBar(
-        title: const Text(
-          'Penguin Premium',
-          style: TextStyle(
-            fontWeight: FontWeight.w800,
-          ),
-        ),
-        centerTitle: true,
-      ),
-      body: SafeArea(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.all(20),
-          child: Center(
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(
-                maxWidth: 760,
-              ),
-              child: Column(
-                crossAxisAlignment:
-                    CrossAxisAlignment.stretch,
-                children: [
-                  Container(
-                    padding: const EdgeInsets.all(30),
-                    decoration: BoxDecoration(
-                      borderRadius:
-                          BorderRadius.circular(24),
-                      gradient: const LinearGradient(
-                        colors: [
-                          Color(0xFF1976D2),
-                          Color(0xFF3949AB),
-                          Color(0xFF00ACC1),
-                        ],
-                      ),
-                    ),
-                    child: const Column(
-                      children: [
-                        Icon(
-                          Icons.workspace_premium_rounded,
-                          size: 65,
-                          color: Colors.white,
-                        ),
-                        SizedBox(height: 18),
-                        Text(
-                          'PENGUIN PREMIUM 3D',
-                          textAlign: TextAlign.center,
-                          style: TextStyle(
-                            color: Colors.white,
-                            fontSize: 25,
-                            fontWeight: FontWeight.w900,
-                          ),
-                        ),
-                        SizedBox(height: 12),
-                        Text(
-                          'Explore products beyond photos.',
-                          textAlign: TextAlign.center,
-                          style: TextStyle(
-                            color: Colors.white,
-                            fontSize: 15,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
+class _PremiumSubscriptionScreenState extends State<PremiumSubscriptionScreen> {
+  static const _perks = [
+    (
+      Icons.local_shipping_rounded,
+      'Priority Express Handling included',
+      'The express add-on fee is removed by the server at checkout.',
+    ),
+    (
+      Icons.api_rounded,
+      'Enterprise Procurement API',
+      '10,000 MCP tool calls a day and the b2b:write scope for wholesale RFQs.',
+    ),
+    (
+      Icons.verified_rounded,
+      'Pro buyer badge on B2B quotes',
+      'Your wholesale requests are marked as coming from a Pro member.',
+    ),
+  ];
 
-                  const SizedBox(height: 24),
+  Map<String, dynamic>? _plan;
+  Map<String, dynamic>? _status;
+  bool _signedIn = false;
+  bool _loading = true;
+  bool _redirecting = false;
+  String? _message;
 
-                  Card(
-                    child: Padding(
-                      padding: const EdgeInsets.all(23),
-                      child: Column(
-                        crossAxisAlignment:
-                            CrossAxisAlignment.start,
-                        children: [
-                          Row(
-                            children: [
-                              Icon(
-                                Icons.verified_outlined,
-                                color: colors.primary,
-                              ),
-                              const SizedBox(width: 10),
-                              const Expanded(
-                                child: Text(
-                                  'Free 3D Showcase Available',
-                                  style: TextStyle(
-                                    fontSize: 18,
-                                    fontWeight:
-                                        FontWeight.w800,
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
+  String get _base => ApiConfig.baseUrl.replaceFirst(RegExp(r'/$'), '');
 
-                          const SizedBox(height: 14),
-
-                          const Text(
-                            'Penguin Store is demonstrating '
-                            'its future Premium 3D experience. '
-                            'Everyone can currently try '
-                            'interactive models without a '
-                            'subscription or payment.',
-                            style: TextStyle(
-                              fontSize: 14,
-                              height: 1.6,
-                            ),
-                          ),
-
-                          const SizedBox(height: 22),
-
-                          SizedBox(
-                            width: double.infinity,
-                            child: FilledButton.icon(
-                              onPressed: () {
-                                Navigator.of(context)
-                                    .maybePop();
-                              },
-                              icon: const Icon(
-                                Icons.view_in_ar_rounded,
-                              ),
-                              label: const Text(
-                                'EXPLORE 3D PRODUCTS',
-                              ),
-                              style: FilledButton.styleFrom(
-                                padding:
-                                    const EdgeInsets.symmetric(
-                                  vertical: 17,
-                                ),
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-
-                  const SizedBox(height: 20),
-
-                  Card(
-                    child: Padding(
-                      padding: const EdgeInsets.all(23),
-                      child: Column(
-                        crossAxisAlignment:
-                            CrossAxisAlignment.start,
-                        children: [
-                          const Text(
-                            'Premium Features',
-                            style: TextStyle(
-                              fontSize: 18,
-                              fontWeight: FontWeight.w800,
-                            ),
-                          ),
-
-                          const SizedBox(height: 20),
-
-                          _feature(
-                            Icons.threed_rotation_rounded,
-                            'Rotate supported 3D products',
-                            colors,
-                          ),
-
-                          _feature(
-                            Icons.zoom_in_rounded,
-                            'Zoom in and examine details',
-                            colors,
-                          ),
-
-                          _feature(
-                            Icons.view_in_ar_rounded,
-                            'Explore T-shirts and future '
-                            '3D product collections',
-                            colors,
-                          ),
-
-                          _feature(
-                            Icons.shopping_bag_outlined,
-                            'Continue shopping normally',
-                            colors,
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-
-                  const SizedBox(height: 20),
-
-                  Container(
-                    padding: const EdgeInsets.all(20),
-                    decoration: BoxDecoration(
-                      color: colors.primary.withValues(
-                        alpha: 0.07,
-                      ),
-                      borderRadius:
-                          BorderRadius.circular(17),
-                    ),
-                    child: Column(
-                      children: [
-                        Icon(
-                          Icons.schedule_rounded,
-                          color: colors.primary,
-                          size: 30,
-                        ),
-
-                        const SizedBox(height: 12),
-
-                        const Text(
-                          'Premium Subscriptions Coming Soon',
-                          textAlign: TextAlign.center,
-                          style: TextStyle(
-                            fontWeight: FontWeight.w800,
-                            fontSize: 16,
-                          ),
-                        ),
-
-                        const SizedBox(height: 10),
-
-                        Text(
-                          'Subscription billing is not '
-                          'enabled during this demonstration. '
-                          'Enjoy the available 3D previews '
-                          'for free. No card is required.',
-                          textAlign: TextAlign.center,
-                          style: TextStyle(
-                            color: colors.onSurfaceVariant,
-                            height: 1.6,
-                            fontSize: 13,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
+  @override
+  void initState() {
+    super.initState();
+    _load();
   }
 
-  Widget _feature(
-    IconData icon,
-    String title,
-    ColorScheme colors,
-  ) {
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 16),
-      child: Row(
-        children: [
-          Icon(
-            icon,
-            color: colors.primary,
-            size: 23,
-          ),
-          const SizedBox(width: 13),
-          Expanded(
-            child: Text(
-              title,
-              style: const TextStyle(
-                fontSize: 14,
-                height: 1.4,
+  Future<Map<String, dynamic>?> _getJson(
+      String path, Map<String, String> headers) async {
+    try {
+      final res = await http
+          .get(Uri.parse('$_base$path'), headers: headers)
+          .timeout(const Duration(seconds: 25));
+      if (res.statusCode != 200) return null;
+      return jsonDecode(res.body) as Map<String, dynamic>;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> _load() async {
+    final headers = await SecureStorageService.jsonHeaders();
+    final signedIn = headers.containsKey('Authorization');
+    final results = await Future.wait([
+      _getJson('/api/premium-subscriptions/plan', headers),
+      signedIn
+          ? _getJson('/api/premium-3d/me', headers)
+          : Future<Map<String, dynamic>?>.value(null),
+    ]);
+    if (!mounted) return;
+    setState(() {
+      _signedIn = signedIn;
+      _plan = results[0];
+      _status = results[1];
+      _loading = false;
+    });
+  }
+
+  Future<void> _openBilling(String path) async {
+    setState(() {
+      _redirecting = true;
+      _message = null;
+    });
+    try {
+      final res = await http
+          .post(
+            Uri.parse('$_base$path'),
+            headers: await SecureStorageService.jsonHeaders(),
+            body: jsonEncode({
+              'frontend_origin': kIsWeb ? Uri.base.origin : null,
+            }),
+          )
+          .timeout(const Duration(seconds: 25));
+      final body = jsonDecode(res.body) as Map<String, dynamic>;
+      final url = Uri.tryParse('${body['url'] ?? ''}');
+      if (res.statusCode != 200 ||
+          url == null ||
+          url.scheme != 'https' ||
+          !url.host.endsWith('.stripe.com')) {
+        throw Exception(body['detail'] ?? 'Billing is unavailable.');
+      }
+      await launchUrl(url, webOnlyWindowName: '_self');
+    } catch (e) {
+      if (mounted) {
+        setState(() => _message = e.toString().replaceFirst('Exception: ', ''));
+      }
+    } finally {
+      if (mounted) setState(() => _redirecting = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final isMember = _status?['is_premium'] == true;
+    final price = _plan?['monthly_price'] as num?;
+    final billingReady = _plan?['billing_configured'] == true;
+
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Penguin Pro',
+            style: TextStyle(fontWeight: FontWeight.w800)),
+        leading: IconButton(
+          icon: const Icon(Icons.arrow_back_rounded),
+          onPressed: () => context.canPop() ? context.pop() : context.go('/'),
+        ),
+      ),
+      body: SafeArea(
+        child: _loading
+            ? const Center(child: CircularProgressIndicator())
+            : SingleChildScrollView(
+                padding: const EdgeInsets.all(20),
+                child: Center(
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 640),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Text(
+                          price == null
+                              ? 'Monthly membership'
+                              : '\$${price.toStringAsFixed(2)} / month',
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(
+                              fontSize: 30, fontWeight: FontWeight.w900),
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          isMember
+                              ? 'Your membership is active.'
+                              : 'Billed securely by Stripe. Cancel any time.',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(color: colors.onSurfaceVariant),
+                        ),
+                        const SizedBox(height: 20),
+                        Card(
+                          child: Column(
+                            children: [
+                              for (final perk in _perks)
+                                ListTile(
+                                  leading: Icon(perk.$1, color: colors.primary),
+                                  title: Text(perk.$2,
+                                      style: const TextStyle(
+                                          fontWeight: FontWeight.w700)),
+                                  subtitle: Text(perk.$3),
+                                ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(height: 20),
+                        if (!_signedIn)
+                          FilledButton(
+                            onPressed: () => context.push('/login'),
+                            child: const Text('Sign in to subscribe'),
+                          )
+                        else if (isMember)
+                          OutlinedButton(
+                            onPressed: _redirecting
+                                ? null
+                                : () => _openBilling(
+                                    '/api/premium-subscriptions/portal'),
+                            child: const Text('Manage billing'),
+                          )
+                        else
+                          FilledButton(
+                            onPressed: _redirecting || !billingReady
+                                ? null
+                                : () => _openBilling(
+                                    '/api/premium-subscriptions/checkout'),
+                            child: Text(billingReady
+                                ? 'Subscribe with Stripe'
+                                : 'Subscription billing is not configured'),
+                          ),
+                        if (_message != null)
+                          Padding(
+                            padding: const EdgeInsets.only(top: 12),
+                            child: Text(_message!,
+                                textAlign: TextAlign.center,
+                                style: TextStyle(color: colors.error)),
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
               ),
-            ),
-          ),
-        ],
       ),
     );
   }

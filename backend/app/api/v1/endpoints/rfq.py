@@ -18,9 +18,12 @@ from app.core.security import (
     require_role,
     resolve_user_role,
 )
+from app.core.membership import is_pro_member, prime_pro_cache
 from app.core.supabase_rest import (
+    escape_like,
     fetch_product_by_id_https,
     get_supabase_client,
+    same_email,
 )
 from app.models import User
 
@@ -50,8 +53,15 @@ class RFQAdminUpdateRequest(BaseModel):
     admin_reply: Optional[str] = Field(default="", max_length=2000)
 
 
+def _deal_value(row: dict[str, Any]) -> float:
+    unit = float(row.get("admin_quote_price") or row.get("target_unit_price") or 0.0)
+    return round(unit * int(row.get("quantity") or 0), 2)
+
+
 def _normalize_rfq(row: dict[str, Any]) -> dict[str, Any]:
     return {
+        "deal_value": _deal_value(row),
+        "is_pro_buyer": is_pro_member(row.get("user_id")),
         "id": int(row.get("id") or 0),
         "user_id": row.get("user_id"),
         "customer_email": str(row.get("customer_email") or ""),
@@ -91,10 +101,11 @@ def submit_rfq(
         raise HTTPException(status_code=422, detail="Enter a valid business email.")
 
     prod = fetch_product_by_id_https(payload.product_id)
+    # The catalog name wins so a quote can never be mislabelled by the client.
     prod_name = (
-        payload.product_name.strip()
-        if payload.product_name and payload.product_name.strip()
-        else (str(prod.get("name")) if prod else f"Product #{payload.product_id}")
+        str(prod.get("name"))
+        if prod
+        else ((payload.product_name or "").strip() or f"Product #{payload.product_id}")
     )
 
     now_iso = datetime.now(timezone.utc).isoformat()
@@ -132,6 +143,7 @@ def submit_rfq(
             "updated_at": now_iso,
         }
         _MEM_RFQS.insert(0, mem_row)
+        del _MEM_RFQS[500:]
         return _normalize_rfq(mem_row)
 
 
@@ -163,11 +175,17 @@ def get_my_rfqs(
         res = (
             client.table("rfq_requests")
             .select("*")
-            .ilike("customer_email", target_email)
+            .ilike("customer_email", escape_like(target_email))
             .order("id", desc=True)
             .execute()
         )
-        items.extend(_normalize_rfq(r) for r in (res.data or []) if isinstance(r, dict))
+        rows = [
+            r
+            for r in (res.data or [])
+            if isinstance(r, dict) and same_email(r.get("customer_email"), target_email)
+        ]
+        prime_pro_cache([r.get("user_id") for r in rows])
+        items.extend(_normalize_rfq(r) for r in rows)
     except Exception:
         pass
 
@@ -195,7 +213,9 @@ def list_admin_rfqs(
         if status_filter and status_filter.strip() and status_filter != "All":
             q = q.eq("status", status_filter.strip())
         res = q.execute()
-        items.extend(_normalize_rfq(r) for r in (res.data or []) if isinstance(r, dict))
+        rows = [r for r in (res.data or []) if isinstance(r, dict)]
+        prime_pro_cache([r.get("user_id") for r in rows])
+        items.extend(_normalize_rfq(r) for r in rows)
     except Exception:
         pass
 

@@ -682,93 +682,42 @@ def check_order_status(order_id: Union[str, int]) -> str:
 
     query_id = int(clean_id)
 
-    # 1. Check in-memory recent orders cache first
+    from app.agent.identity import current_agent_identity
+
+    identity = current_agent_identity()
+    if identity is None:
+        return json.dumps({"error": "Please sign in to view your order status."})
+
     try:
         from app.routers.orders import get_order_record
 
-        mem_order = get_order_record(query_id)
-        if mem_order is not None:
-            items = mem_order.get("items") or []
-            tracking_numbers = [
-                i.get("tracking_number") for i in items if i.get("tracking_number")
-            ]
-            return json.dumps(
-                {
-                    "action": "order_status",
-                    "order": {
-                        "order_id": str(query_id),
-                        "created_at": mem_order.get("created_at"),
-                        "total": float(mem_order.get("total_amount") or 0.0),
-                        "overall_status": mem_order.get("payment_status", "CONFIRMED").upper(),
-                        "tracking_numbers": tracking_numbers,
-                        "items": items,
-                    },
-                },
-                ensure_ascii=False,
-            )
-    except Exception:
-        pass
-
-    # 2. Query Supabase HTTPS REST
-    try:
-        client = get_supabase_client()
-        ord_res = client.table("orders").select("*").eq("id", query_id).limit(1).execute()
-        rows = ord_res.data or []
-        if not rows:
-            return json.dumps({"error": f"Order {query_id} could not be found."})
-
-        order_row = rows[0]
-        items_res = (
-            client.table("order_items")
-            .select("*")
-            .eq("order_id", query_id)
-            .execute()
+        record = get_order_record(query_id)
+        owns = record is not None and (
+            identity.is_admin
+            or str(record.get("customer_email") or "").strip().lower() == identity.email
+            or str(record.get("user_id") or "") == str(identity.user_id)
         )
-        raw_items = items_res.data or []
-        items = []
-        tracking_numbers = []
-        statuses = set()
+        # Missing and foreign orders answer identically: no existence oracle.
+        if not owns:
+            return json.dumps({"error": f"Order {query_id} was not found for your account."})
 
-        for item in raw_items:
-            pid = item.get("product_id")
-            p_dict = fetch_product_by_id_https(int(pid)) if pid else None
-            d_status = str(item.get("dispatch_status") or "QUEUED_FOR_PACKING").upper()
-            statuses.add(d_status)
-            trk = item.get("tracking_number")
-            if trk:
-                tracking_numbers.append(str(trk))
-            items.append(
-                {
-                    "order_item_id": item.get("id"),
-                    "product_id": pid,
-                    "product_name": (p_dict or {}).get("name") or f"Product #{pid}",
-                    "quantity": item.get("quantity", 1),
-                    "unit_price": float(item.get("unit_price") or 0.0),
-                    "fulfillment_type": item.get("fulfillment_type") or "IN_HOUSE",
-                    "dispatch_status": d_status,
-                    "tracking_number": trk,
-                }
-            )
-
-        overall_status = (
-            "NO_FULFILLMENT_DATA"
-            if not statuses
-            else (next(iter(statuses)) if len(statuses) == 1 else "PARTIALLY_FULFILLED")
-        )
-
+        items = record.get("items") or []
         return json.dumps(
             {
                 "action": "order_status",
                 "order": {
                     "order_id": str(query_id),
-                    "created_at": order_row.get("created_at"),
-                    "total": float(order_row.get("total_amount") or 0.0),
-                    "overall_status": overall_status,
-                    "tracking_numbers": tracking_numbers,
+                    "created_at": record.get("created_at"),
+                    "total": float(record.get("total_amount") or 0.0),
+                    "overall_status": str(record.get("status") or record.get("payment_status") or "Confirmed").upper(),
+                    "tracking_numbers": [
+                        i.get("tracking_number") for i in items if i.get("tracking_number")
+                    ],
                     "items": items,
                 },
             },
             ensure_ascii=False,
+            default=str,
         )
     except Exception:
         logger.exception("[TOOL ERROR] check_order_status failed")
@@ -937,6 +886,11 @@ def operations_overview() -> str:
     Retrieve live store operational telemetry from Supabase over HTTPS.
     """
     logger.info("[TOOL CALLED] operations_overview")
+    from app.agent.identity import current_agent_identity
+
+    identity = current_agent_identity()
+    if identity is None or not identity.is_admin:
+        return json.dumps({"error": "Store operations telemetry is restricted to administrators."})
     try:
         all_products = fetch_products_https()
         active_3d_ids = fetch_3d_catalog_ids_https()

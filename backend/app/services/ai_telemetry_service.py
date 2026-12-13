@@ -256,6 +256,12 @@ def record_multimodal_search_metric(
     )
 
 
+def _offline_percent(report: dict, key: str) -> float | None:
+    """A ratio from the offline evaluation report, or None when it was never measured."""
+    value = report.get(key)
+    return round(float(value) * 100.0, 1) if value is not None else None
+
+
 def get_ai_metrics_summary(db: Session) -> dict[str, Any]:
     """Compute examiner-ready KPIs across Visual Search, CTRL-X, Fake Review Engine, and 3D GLB Optimizer."""
     eval_report = _load_eval_report()
@@ -281,13 +287,10 @@ def get_ai_metrics_summary(db: Session) -> dict[str, Any]:
         vs_latency = round(sum(x.latency_ms for x in vs_logs) / vs_calls, 1)
         t1_vals = [x.top1_similarity for x in vs_logs if x.top1_similarity is not None and x.top1_similarity > 0]
         t5_vals = [x.avg_top5_similarity for x in vs_logs if x.avg_top5_similarity is not None and x.avg_top5_similarity > 0]
-        vs_top1 = round(sum(t1_vals) / len(t1_vals), 4) if t1_vals else 0.912
-        vs_top5 = round(sum(t5_vals) / len(t5_vals), 4) if t5_vals else 0.845
+        vs_top1 = round(sum(t1_vals) / len(t1_vals), 4) if t1_vals else None
+        vs_top5 = round(sum(t5_vals) / len(t5_vals), 4) if t5_vals else None
     else:
-        vs_calls = int(vs_bench.get("catalog_queries_tested", 10)) + int(vs_bench.get("non_db_queries_tested", 4))
-        vs_latency = float(vs_bench.get("mean_latency_ms", 658.6))
-        vs_top1 = 0.924
-        vs_top5 = float(vs_bench.get("mean_precision_at_5", 0.88))
+        vs_calls, vs_latency, vs_top1, vs_top5 = 0, None, None, None
 
     # 2. CTRL-X Agent & RAG aggregation
     ctrlx_logs = [x for x in logs if x.subsystem == "ctrlx_agent"]
@@ -324,15 +327,12 @@ def get_ai_metrics_summary(db: Session) -> dict[str, Any]:
             1,
         )
     else:
-        c_calls = int(ctrlx_bench.get("workflows_tested", 8))
-        c_latency = float(ctrlx_bench.get("mean_latency_ms", 2447.9))
-        c_tools = 1.4
-        c_success_rate = float(ctrlx_bench.get("execution_success_rate", 1.0)) * 100.0
+        c_calls, c_latency, c_tools, c_success_rate = 0, None, None, None
 
     # 3. Fake Review Detection Engine aggregation
     total_reviews = 0
     flagged_reviews = 0
-    avg_trust = 88.5
+    avg_trust = None
     try:
         total_reviews = int(db.query(func.count(Review.id)).scalar() or 0)
         flagged_reviews = int(
@@ -359,12 +359,12 @@ def get_ai_metrics_summary(db: Session) -> dict[str, Any]:
     authentic_ratio = (
         round((authentic_count / total_reviews) * 100.0, 1)
         if total_reviews > 0
-        else 100.0
+        else None
     )
     flagged_ratio = (
         round((flagged_reviews / total_reviews) * 100.0, 1)
         if total_reviews > 0
-        else 0.0
+        else None
     )
 
     # 4. 3D GLB Optimizer aggregation
@@ -385,14 +385,11 @@ def get_ai_metrics_summary(db: Session) -> dict[str, Any]:
         orig_vals = [x.original_size_kb for x in glb_logs if x.original_size_kb is not None]
         opt_vals = [x.optimized_size_kb for x in glb_logs if x.optimized_size_kb is not None]
         red_vals = [x.reduction_percent for x in glb_logs if x.reduction_percent is not None]
-        avg_orig_kb = round(sum(orig_vals) / max(1, len(orig_vals)), 1)
-        avg_opt_kb = round(sum(opt_vals) / max(1, len(opt_vals)), 1)
-        avg_red_pct = round(sum(red_vals) / max(1, len(red_vals)), 1)
+        avg_orig_kb = round(sum(orig_vals) / len(orig_vals), 1) if orig_vals else None
+        avg_opt_kb = round(sum(opt_vals) / len(opt_vals), 1) if opt_vals else None
+        avg_red_pct = round(sum(red_vals) / len(red_vals), 1) if red_vals else None
     else:
-        g_count = max(1, active_3d_count)
-        avg_orig_kb = 14820.0
-        avg_opt_kb = 4190.0
-        avg_red_pct = 71.7
+        g_count, avg_orig_kb, avg_opt_kb, avg_red_pct = 0, None, None, None
 
     # 5. Voice AI, Voice Concierge & Multimodal RRF Search aggregation
     mem_snapshot = list(_MEMORY_METRICS)
@@ -451,7 +448,7 @@ def get_ai_metrics_summary(db: Session) -> dict[str, Any]:
     vc_success_rate = (
         round((sum(1 for e in vc_entries if e.get("success")) / len(vc_entries)) * 100.0, 1)
         if vc_entries
-        else 100.0
+        else None
     )
 
     if not mm_logs:
@@ -480,9 +477,9 @@ def get_ai_metrics_summary(db: Session) -> dict[str, Any]:
         p95_idx = min(len(all_latencies) - 1, int(len(all_latencies) * 0.95))
         p95_val = round(all_latencies[p95_idx], 1)
     else:
-        p50_val = 142.0
-        p95_val = 380.0
-    total_ai_events = len(logs) if logs else (len(mem_snapshot) + vs_calls + c_calls)
+        p50_val = None
+        p95_val = None
+    total_ai_events = len(logs) if logs else len(mem_snapshot)
 
     if logs:
         recent_serialized = [
@@ -529,25 +526,25 @@ def get_ai_metrics_summary(db: Session) -> dict[str, Any]:
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "p50_latency_ms": p50_val,
         "p95_latency_ms": p95_val,
-        "fake_review_precision": authentic_ratio,
+        "authentic_review_share_percent": authentic_ratio,
         "total_ai_events": total_ai_events,
         "visual_search": {
             "total_queries": vs_calls,
             "avg_latency_ms": vs_latency,
             "avg_top1_similarity": vs_top1,
             "avg_top5_similarity": vs_top5,
-            "sharp_top1_accuracy_percent": round(float(vs_bench.get("sharp_top1_accuracy", 1.0)) * 100.0, 1),
-            "blurred_hit_at_5_percent": round(float(vs_bench.get("blurred_hit_at_5", 1.0)) * 100.0, 1),
-            "non_db_rejection_accuracy_percent": round(float(vs_bench.get("non_db_rejection_accuracy", 1.0)) * 100.0, 1),
+            "sharp_top1_accuracy_percent": _offline_percent(vs_bench, "sharp_top1_accuracy"),
+            "blurred_hit_at_5_percent": _offline_percent(vs_bench, "blurred_hit_at_5"),
+            "non_db_rejection_accuracy_percent": _offline_percent(vs_bench, "non_db_rejection_accuracy"),
         },
         "ctrlx_agent": {
             "total_sessions": c_calls,
             "avg_latency_ms": c_latency,
             "avg_tool_calls": c_tools,
             "tool_success_rate_percent": c_success_rate,
-            "intent_routing_accuracy_percent": round(float(ctrlx_bench.get("intent_routing_accuracy", 1.0)) * 100.0, 1),
-            "rag_fact_grounding_percent": round(float(rag_bench.get("full_fact_grounding_rate", 1.0)) * 100.0, 1),
-            "rag_mean_latency_ms": float(rag_bench.get("mean_retrieval_latency_ms", 0.36)),
+            "intent_routing_accuracy_percent": _offline_percent(ctrlx_bench, "intent_routing_accuracy"),
+            "rag_fact_grounding_percent": _offline_percent(rag_bench, "full_fact_grounding_rate"),
+            "rag_mean_latency_ms": rag_bench.get("mean_retrieval_latency_ms"),
         },
         "review_trust_engine": {
             "total_reviews_analyzed": total_reviews,
@@ -650,7 +647,7 @@ def export_ai_metrics_csv(db: Session) -> str:
         )
 
     if not rows:
-        # Include in-memory & baseline evaluation rows if DB log table is unavailable
+        # The database log is unavailable: export only what this process actually measured.
         for idx, m in enumerate(_MEMORY_METRICS):
             meta = m.get("metadata") or {}
             writer.writerow(
@@ -675,11 +672,5 @@ def export_ai_metrics_csv(db: Session) -> str:
                     meta.get("action_executed", ""),
                 ]
             )
-        if not _MEMORY_METRICS:
-            now_str = datetime.now(timezone.utc).isoformat()
-            writer.writerow([1, now_str, "visual_search", "resnet50_pgvector_benchmark", 658.6, True, 0.924, 0.88, "", "", "", "", "", "", "", "", "", ""])
-            writer.writerow([2, now_str, "ctrlx_agent", "multi_agent_orchestrator_benchmark", 2447.9, True, "", "", 2, "", "", "", "", "", "", "", "", ""])
-            writer.writerow([3, now_str, "review_trust", "trust_scoring_benchmark", 14.2, True, "", "", "", 88.5, False, "", "", "", "", "", "", ""])
-            writer.writerow([4, now_str, "glb_optimizer", "texture_downscale_512px", 412.0, True, "", "", "", "", "", 14820.0, 4190.0, 71.7, "", "", "", ""])
 
     return output.getvalue()

@@ -18,6 +18,7 @@ from app.services.ai_telemetry_service import (
     export_ai_metrics_csv,
     get_ai_metrics_summary,
 )
+from app.services.revenue_service import summarize_revenue
 from app.services.review_trust_service import get_or_generate_product_review_insights
 
 router = APIRouter(prefix="/admin", tags=["Admin RBAC"])
@@ -87,7 +88,7 @@ def update_user_role(
 def list_all_orders_admin(
     limit: int = Query(default=50, ge=1, le=200),
     db: Session = Depends(get_db),
-    caller: User = Depends(require_role(["admin", "supplier"])),
+    caller: User = Depends(require_role(["admin"])),
 ):
     orders = (
         db.query(Order)
@@ -128,7 +129,7 @@ def update_order_dispatch_status(
     order_id: int,
     payload: OrderStatusUpdateRequest,
     db: Session = Depends(get_db),
-    caller: User = Depends(require_role(["admin", "supplier"])),
+    caller: User = Depends(require_role(["admin"])),
 ):
     order = db.query(Order).filter(Order.id == order_id).first()
     if order is None:
@@ -301,6 +302,14 @@ def moderate_review_status(
 # ---------------------------------------------------------------------------
 # PHASE 3: EXAMINER-READY AI EVALUATION & METRICS ENDPOINTS
 # ---------------------------------------------------------------------------
+
+@router.get("/revenue")
+def get_admin_revenue_summary(
+    admin_user: User = Depends(require_role(["admin"])),
+):
+    """Revenue streams and unit economics aggregated from live Supabase rows."""
+    return summarize_revenue()
+
 
 @router.get("/ai-metrics/summary")
 def get_admin_ai_metrics_summary(
